@@ -31,6 +31,7 @@ def parse_args(argv=None):
     parser.add_argument("--planner", choices=("fixed", "dsh"), default="fixed")
     parser.add_argument("--dsh-bin", default="dsh")
     parser.add_argument("--dsh-timeout", type=int, default=120)
+    parser.add_argument("--skip-blind", action="store_true", help="dev-only research; do not sample the blind split")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--patience", type=int, default=2)
     parser.add_argument("--steps", type=int, default=20)
@@ -153,7 +154,7 @@ def run(args):
         raise ValueError("monitor and demo replay must provide at least one full training batch")
 
     dev_cost = len(splits["dev"]) * args.eval_samples * args.max_new_tokens
-    blind_cost = len(splits["blind"]) * args.eval_samples * args.max_new_tokens
+    blind_cost = 0 if args.skip_blind else len(splits["blind"]) * args.eval_samples * args.max_new_tokens
     rollout_cost = len(splits["rollout"]) * args.samples * args.max_new_tokens
     step_cost = args.seq_len * args.batch_size
     train_used = args.demo_bootstrap_steps * step_cost if args.demo else 0
@@ -270,18 +271,21 @@ def run(args):
             }
             replay = dsh_plan(executable, args.dsh_timeout, report, directory, replay)
 
-    blind_initial = score(origin, splits["blind"], args, eval_seed + 1,
-                          root / "blind_initial.jsonl")
-    generated_used += blind_cost
-    blind_best = blind_initial
-    if best != origin:
-        blind_best = score(best, splits["blind"], args, eval_seed + 1,
-                           root / "blind_best.jsonl")
+    blind = {}
+    if not args.skip_blind:
+        blind_initial = score(origin, splits["blind"], args, eval_seed + 1,
+                              root / "blind_initial.jsonl")
         generated_used += blind_cost
+        blind_best = blind_initial
+        if best != origin:
+            blind_best = score(best, splits["blind"], args, eval_seed + 1,
+                               root / "blind_best.jsonl")
+            generated_used += blind_cost
+        blind = {"blind_initial": metrics(blind_initial), "blind_best": metrics(blind_best)}
     result = {
         "stop_reason": reason, "best_checkpoint": str(checkpoint_path(best)),
         "initial_dev": initial, "best_dev": metrics(best_scores),
-        "blind_initial": metrics(blind_initial), "blind_best": metrics(blind_best),
+        **blind,
         "generation_token_slots": generated_used, "train_token_slots": train_used,
         "supervised_tokens": supervised_used, "rounds": outcomes,
     }
