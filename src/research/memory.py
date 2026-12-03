@@ -37,14 +37,14 @@ class Memory:
                 );
             """)
 
-    def claim(self, protocol, seed, ratio, artifact):
+    def claim(self, protocol, seed, ratio, artifact, plan=None):
         scope = fingerprint(protocol)
         trial_id = fingerprint([scope, seed, ratio])
         with closing(self._connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO scopes VALUES (?, ?)", (scope, encode(protocol)))
             inserted = db.execute(
-                "INSERT OR IGNORE INTO trials VALUES (?, ?, ?, ?, 'running', ?, NULL)",
-                (trial_id, scope, seed, ratio, str(artifact)),
+                "INSERT OR IGNORE INTO trials VALUES (?, ?, ?, ?, 'running', ?, ?)",
+                (trial_id, scope, seed, ratio, str(artifact), encode({"plan": plan}) if plan else None),
             ).rowcount
         return trial_id if inserted else None
 
@@ -52,6 +52,10 @@ class Memory:
         if status not in ("evaluated", "infeasible", "failed"):
             raise ValueError("invalid terminal trial status")
         with closing(self._connect()) as db, db:
+            row = db.execute("SELECT evidence FROM trials WHERE id=? AND status='running'",
+                             (trial_id,)).fetchone()
+            if row and row["evidence"]:
+                evidence = {**evidence, **json.loads(row["evidence"])}
             updated = db.execute(
                 "UPDATE trials SET status=?, evidence=? WHERE id=? AND status='running'",
                 (status, encode(evidence), trial_id),
@@ -67,7 +71,8 @@ class Memory:
     def records(self, scope):
         with closing(self._connect()) as db:
             rows = db.execute("SELECT * FROM trials WHERE scope=? ORDER BY seed, ratio", (scope,))
-            return [dict(row, evidence=json.loads(row["evidence"])) for row in rows]
+            return [dict(row, evidence=json.loads(row["evidence"]) if row["evidence"] else {})
+                    for row in rows]
 
 
 def comparisons(records, baseline, ratios, seeds, min_gain, max_regression):
@@ -103,6 +108,10 @@ def comparisons(records, baseline, ratios, seeds, min_gain, max_regression):
                         pair["delta"] >= min_gain and pair["delta"] > 0
                         and min(pair["family_deltas"].values()) >= -max_regression
                     )
+                    prediction = b.get("plan", {}).get("hypothesis", {}).get("predicted_gate")
+                    if prediction is not None:
+                        pair["predicted_gate"] = prediction
+                        pair["prediction_matched"] = prediction == pair["clears_gate"]
             pairs.append(pair)
         matched = [p for p in pairs if "delta" in p]
         if len(matched) >= 2 and all(p["clears_gate"] for p in matched):
@@ -122,7 +131,18 @@ def comparisons(records, baseline, ratios, seeds, min_gain, max_regression):
     return result
 
 
-def next_trial(records, baseline, ratios, seeds, findings):
+def scope_findings(protocol, records):
+    """Summarize all arms under their original protocol and thresholds."""
+    return comparisons(records, protocol["baseline"], sorted({r["ratio"] for r in records}),
+                       sorted({r["seed"] for r in records}), protocol["config"]["min_gain"],
+                       protocol["config"]["max_regression"])
+
+
+# Prefer replication-backed leads. Screen unknown arms before retrying a negative result.
+SOURCE_RANK = {"replicated_dev_signal": 0, "needs_replication": 1, "did_not_clear_gate": 3}
+
+
+def next_trial(records, baseline, ratios, seeds, findings, recalled=None):
     """Screen each arm, then prioritize replication of promising arms."""
     trials = {(r["seed"], r["ratio"]): r for r in records}
     missing = []
@@ -130,18 +150,31 @@ def next_trial(records, baseline, ratios, seeds, findings):
         ratio = finding["ratio"]
         checked = sum((seed, ratio) in trials for seed in seeds)
         priority = 0 if checked == 0 else 1 if finding["finding"] == "needs_replication" else 2
+        source = (recalled or {}).get(ratio)
+        source_rank = SOURCE_RANK.get(source["finding"], 2) if source and checked == 0 else 2
         for index, seed in enumerate(seeds):
             if (seed, ratio) in trials:
                 continue
             control = trials.get((seed, baseline))
             if control and control["status"] != "evaluated":
                 continue
-            missing.append((priority, checked, index, ratio, seed, control is None, finding))
+            missing.append((priority, source_rank, checked, index, ratio, seed, control is None, finding))
     if not missing:
         return None
-    _, _, _, ratio, seed, need_control, evidence = min(missing, key=lambda row: row[:4])
+    _, _, _, _, ratio, seed, need_control, evidence = min(missing, key=lambda row: row[:5])
+    source = (recalled or {}).get(ratio)
+    local_signal = evidence["finding"]
+    basis = local_signal if local_signal != "no_matched_evidence" else (source or {}).get("finding")
+    predicted_gate = None
+    if basis in ("needs_replication", "replicated_dev_signal", "did_not_clear_gate"):
+        predicted_gate = basis != "did_not_clear_gate"
     return {
         "ratio": baseline if need_control else ratio, "seed": seed,
+        "hypothesis": {
+            "question": "Does changing replay_fraction improve dev pass@1 within the family regression limit?",
+            "candidate_ratio": ratio, "baseline_ratio": baseline, "predicted_gate": predicted_gate,
+            "basis": basis or "untested", "source_evidence": source,
+        },
         "reason": "matched_control_first" if need_control else (
             "replicate_dev_signal" if evidence["finding"] == "needs_replication" else "screen_untried_pair"
         ),

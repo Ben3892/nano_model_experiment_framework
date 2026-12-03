@@ -179,6 +179,33 @@ python -m src.research.run --workspace runs/research --list-scopes
   作答或读取盲测指标**。冻结方案后，应单独做最终盲测。当前只支持 Torch CPU 的 replay
   配比实验，不把合成算术的最优比例外推到真实任务。
 
+### 用旧实验提出下一轮假设
+
+更换训练步数、数据或初始权重后，可以指定同一工作区里的源协议。控制器从源协议取出每个 replay 比例的配对实验，按两个 seed 复现、单 seed 过门槛、未知或混合、未过门槛的顺序选择尚未探索的比例。只有研究问题、协议 schema 和 baseline 比例一致才能调用。目标协议一旦有可比较的本地结果，后续预测以本地结果为准。
+
+下面的例子可在 CPU 上从头运行。第一次使用新的工作区；后续命令复用该目录。
+
+```bash
+python -m src.research.run --demo --workspace runs/replay-transfer \
+  --ratios 0.5 --max-trials 4 > source-report.json
+SOURCE_SCOPE=$(python -c 'import json; print(json.load(open("source-report.json"))["scope"])')
+
+# 先比较同一个未运行的目标，观察 next_trial.hypothesis.candidate_ratio
+python -m src.research.run --demo --workspace runs/replay-transfer --steps 19 --ratios 0.1 0.5
+python -m src.research.run --demo --workspace runs/replay-transfer --steps 19 --ratios 0.1 0.5 \
+  --recall-scope "$SOURCE_SCOPE"
+
+# 执行新协议的 baseline 和第一个候选
+python -m src.research.run --demo --workspace runs/replay-transfer --steps 19 --ratios 0.1 0.5 \
+  --recall-scope "$SOURCE_SCOPE" --max-trials 2
+```
+
+每项试验在启动前把 `hypothesis` 存入 SQLite，记录要比较的比例、选择依据和是否预计通过目标门槛（`predicted_gate`，未知时为 `null`）。`source_evidence` 可追到源协议、变化的字段和原始配对 trial ID。目标的 `findings[].pairs` 记录本地实测增益；有明确预测及有效配对时，`prediction_matched` 显示预测是否兑现。用 `--inspect-scope` 可以在新进程中查看这段历史。
+
+在 PyTorch 2.7.1 CPU 合成算术示例中，20 步时 0.5 相对 0.2 的 dev pass@1 在 seed 42 和 43 上分别提高 3.125 和 5.625 个百分点。改成 19 步后，冷启动计划先筛 0.1，调用源记忆的计划先复验 0.5。目标 seed 42 实测下降 1.25 个百分点，记录为 `prediction_matched=false`。这个例子验证了经验能改变实验顺序，也能被新的测量推翻。比较两种策略的样本效率还需要在相同总预算下分别运行完整搜索。
+
+此设计借鉴 SIM 对优化过程保存理由、预测、观察与评估上下文的做法。这里的决策对象是固定候选集里的训练配比，预测由配对结果和预设规则生成。[Self-Improvement Memory Enables Continual Recursive Self-Improvement](https://arxiv.org/abs/2611.18856)
+
 ## 后续实现
 
 - 接入 verl，记录 rollout、reward 和训练日志，先跑通可复现的 RL 实验。

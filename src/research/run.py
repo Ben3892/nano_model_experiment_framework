@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 
-from .memory import Memory, comparisons, fingerprint, next_trial
+from .memory import Memory, comparisons, fingerprint, next_trial, scope_findings
 
 SPLITS = ("rollout", "replay", "monitor", "dev", "blind")
 
@@ -32,6 +32,7 @@ def parse_args(argv=None):
     source.add_argument("--data-dir", type=Path)
     source.add_argument("--list-scopes", action="store_true", help="list saved experiment protocols")
     source.add_argument("--inspect-scope", help="show a saved protocol and its raw experiment records")
+    parser.add_argument("--recall-scope", help="use a previous scope to prioritize fresh target trials")
     parser.add_argument("--init-from", type=Path)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--baseline", type=float, default=0.2)
@@ -50,8 +51,8 @@ def parse_args(argv=None):
     parser.add_argument("--max-regression", type=float, default=0.02)
     args = parser.parse_args(argv)
     if args.list_scopes or args.inspect_scope:
-        if args.init_from or args.max_trials:
-            parser.error("memory inspection cannot start training")
+        if args.init_from or args.max_trials or args.recall_scope:
+            parser.error("memory inspection does not take trial or recall options")
         return args
     if not args.demo and not args.data_dir:
         parser.error("provide --demo or --data-dir, or inspect existing memory")
@@ -149,6 +150,24 @@ def run_trial(args, protocol, plan, directory):
     return "evaluated", proof
 
 
+def recall(memory, source_id, target):
+    if not source_id:
+        return {}
+    scopes = memory.scopes() if memory.path.is_file() else []
+    source = next((s["protocol"] for s in scopes if s["id"] == source_id), None)
+    if source is None:
+        raise ValueError("unknown recall scope; see --list-scopes")
+    if source_id == fingerprint(target):
+        raise ValueError("source equals target; omit --recall-scope to resume")
+    if any(source.get(k) != target[k] for k in ("schema", "study", "baseline")):
+        raise ValueError("recall requires the same study, protocol schema and baseline ratio")
+    # Keep the reference to the original protocol so its inputs and thresholds remain inspectable.
+    changed = [k for k in target if k != "config" and source.get(k) != target[k]]
+    changed.extend("config." + k for k, v in target["config"].items() if source["config"].get(k) != v)
+    return {f["ratio"]: {"scope": source_id, "changed_fields": changed, **f}
+            for f in scope_findings(source, memory.records(source_id))}
+
+
 def run(args):
     root = args.workspace.resolve()
     memory = Memory(root / "memory.sqlite3")
@@ -158,9 +177,12 @@ def run(args):
             return {"scopes": scopes, "this_invocation": []}
         for scope in scopes:
             if scope["id"] == args.inspect_scope:
-                return {**scope, "trials": memory.records(scope["id"]), "this_invocation": []}
+                records = memory.records(scope["id"])
+                return {**scope, "trials": records, "findings": scope_findings(scope["protocol"], records),
+                        "this_invocation": []}
         raise ValueError("unknown experiment scope")
     protocol = protocol_for(args)
+    recalled = recall(memory, args.recall_scope, protocol)
     if args.max_trials:
         root.mkdir(parents=True, exist_ok=True)
         memory.initialize()
@@ -169,7 +191,7 @@ def run(args):
         records = memory.records(fingerprint(protocol)) if memory.path.is_file() else []
         findings = comparisons(records, args.baseline, args.ratios, args.seeds,
                                args.min_gain, args.max_regression)
-        return records, findings, next_trial(records, args.baseline, args.ratios, args.seeds, findings)
+        return records, findings, next_trial(records, args.baseline, args.ratios, args.seeds, findings, recalled)
 
     completed = []
     while len(completed) < args.max_trials:
@@ -177,7 +199,7 @@ def run(args):
         if plan is None:
             break
         directory = root / "trials" / uuid.uuid4().hex
-        trial = memory.claim(protocol, plan["seed"], plan["ratio"], directory)
+        trial = memory.claim(protocol, plan["seed"], plan["ratio"], directory, plan=plan)
         if trial is None:  # Another worker claimed this key; reload its state.
             continue
         try:
@@ -194,6 +216,7 @@ def run(args):
     return {
         "scope": fingerprint(protocol),
         "protocol": protocol,
+        "recall_scope": args.recall_scope,
         "this_invocation": completed,
         "next_trial": plan,
         "findings": findings,
