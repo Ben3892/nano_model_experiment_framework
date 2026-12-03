@@ -138,6 +138,47 @@ CUDA_VISIBLE_DEVICES=0 python -m src.rsi.run_round --backend megatron-patch \
 
 查看 `round_001/rollouts.jsonl`、`training/megatron.log`、`dev.jsonl`、`decision.json` 与最终 `best.json`。采样日志及其启动参数和输入保存在同目录。如果 `stop_reason` 为 `insufficient_positive_coverage`，检查 rollout 中正确且带 EOS 的样本数与 prompt 覆盖后，再调整种子模型或采样预算。
 
+## AutoResearch：跨运行的实验记忆
+
+`src.research.run` 把现有 RSI 当作固定的实验执行器：先跑 baseline，再跑只改变
+`replay_fraction` 的对照，复用同一 seed 下的初始化、rollout、训练与评测设置。
+控制器只从允许的比例和 seed 中选下一次试验，不修改代码、不调用模型 API，也不会提交 GPU 作业。
+
+```bash
+# 只看下一项计划；不训练，不创建目录
+python -m src.research.run --demo --workspace runs/research --ratios 0.5
+
+# 最多执行两次：seed 42 的 baseline 和候选。stdout 为 JSON 报告
+python -m src.research.run --demo --workspace runs/research --ratios 0.5 --max-trials 2
+
+# 新进程读取同一记忆：跳过已试组合，从下一组 seed 继续
+python -m src.research.run --demo --workspace runs/research --ratios 0.5 --max-trials 2
+
+# 查看记忆中的历次实验协议，也可用 --inspect-scope SCOPE_ID 查看原始记录
+python -m src.research.run --workspace runs/research --list-scopes
+```
+
+- **记什么**：`memory.sqlite3` 保存运行状态、可比协议、指标、预算和证据路径。
+  每次运行的 `trials/.../plan.json` 记录选择理由和历史证据 ID，RSI 的
+  `decision.json`、逐题 dev 结果及日志保留原始证据。失败、覆盖不足和无收益也保留。
+- **怎么用记忆**：先探索没测试过的比例，再优先用新 seed 复验过门槛的候选；每次先补同
+  seed 的 baseline。比较**候选** dev 指标，不比较可能保留了旧 checkpoint 的
+  `best_dev`。实际入库比例相同、训练/采样 token 位置预算不同、初始化或 rollout 不同的
+  对照不计入结论。
+- **什么算经验**：至少两个 seed 的配对 `pass@1` 增益都达到 `--min-gain`（默认 2pp），
+  且各题族均未回退超过 `--max-regression`（默认 2pp），才标记
+  `replicated_dev_signal`。同时保留 pass@k 和重复作答指标供检查。这是同一 dev 集上的
+  复验信号，不是独立外部验证，也不是统计显著性声明。
+- **怎么隔离**：训练/生成预算、数据或初始权重内容、代码、Python/PyTorch 版本变化会
+  开启新协议；不会把旧证据当成当前协议结果。`--ratios` 和 `--seeds` 可扩展而不清空历史。
+  单次调用受 `--max-trials`、每次 token 上限和超时控制。失败组合不会自动重试；
+  强制终止留下的 `running` 条目也不会自动重跑。记忆使用本机 SQLite，实验目录应与
+  数据库一起保留，不建议放在不保证 SQLite 锁语义的共享文件系统。
+- **用自己的数据**：用 `--data-dir DIR --init-from CHECKPOINT.pt` 替代 `--demo`，
+  沿用上述 RSI 五份 JSONL 的契约。搜索会验证 blind 与其他切分不重叠，但**不会对 blind
+  作答或读取盲测指标**。冻结方案后，应单独做最终盲测。当前只支持 Torch CPU 的 replay
+  配比实验，不把合成算术的最优比例外推到真实任务。
+
 ## 后续实现
 
 - 接入 verl，记录 rollout、reward 和训练日志，先跑通可复现的 RL 实验。
