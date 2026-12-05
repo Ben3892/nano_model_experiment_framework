@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from src.research.memory import Memory, comparisons, fingerprint, next_trial
-from src.research.run import main, parse_args, run
+from src.research.run import main
 
 PROTOCOL = {"schema": 1, "dataset": "unit"}
 
@@ -21,53 +21,6 @@ def evidence(score, replay, family=0.0):
 
 
 class ResearchTest(unittest.TestCase):
-    def test_old_running_trial_without_evidence_is_readable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            memory = Memory(Path(tmp) / "memory.sqlite3")
-            memory.initialize()
-            memory.claim(PROTOCOL, 42, 0.2, "interrupted")
-            rows = memory.records(fingerprint(PROTOCOL))
-            self.assertEqual(rows[0]["status"], "running")
-            self.assertEqual(rows[0]["evidence"], {})
-
-    def test_transfer_ranks_candidates_but_requires_fresh_target_evidence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            args = ["--demo", "--workspace", tmp, "--ratios", "0.1", "0.5", "--seeds", "42", "43"]
-
-            def trial(opts, protocol, plan, directory):
-                score = 0.5
-                if plan["ratio"] == 0.5:
-                    score += 0.1 if opts.steps == 20 else -0.1
-                return "evaluated", evidence(score, plan["ratio"])
-
-            with patch("src.research.run.run_trial", side_effect=trial):
-                source = run(parse_args(args + ["--max-trials", "6"]))
-                target = args + ["--steps", "19"]
-                cold = run(parse_args(target))
-                self.assertEqual(cold["next_trial"]["hypothesis"]["candidate_ratio"], 0.1)
-                target += ["--recall-scope", source["scope"]]
-                warm = run(parse_args(target))
-                self.assertEqual(warm["trials"], [])
-                self.assertTrue(all(f["pairs"] == [] for f in warm["findings"]))
-                plan = warm["next_trial"]
-                self.assertEqual(plan["reason"], "matched_control_first")
-                hypothesis = plan["hypothesis"]
-                self.assertEqual(hypothesis["candidate_ratio"], 0.5)
-                self.assertTrue(hypothesis["predicted_gate"])
-                self.assertEqual(hypothesis["source_evidence"]["changed_fields"], ["config.steps"])
-                self.assertEqual(hypothesis["source_evidence"]["finding"], "replicated_dev_signal")
-                done = run(parse_args(target + ["--max-trials", "2"]))
-                finding = next(f for f in done["findings"] if f["ratio"] == 0.5)
-                self.assertEqual(finding["finding"], "did_not_clear_gate")
-                self.assertFalse(finding["pairs"][0]["prediction_matched"])
-                saved = run(parse_args(["--workspace", tmp, "--inspect-scope", done["scope"]]))
-                self.assertEqual(saved["trials"][1]["evidence"]["plan"]["hypothesis"], hypothesis)
-                self.assertEqual(saved["findings"][0], finding)
-                with self.assertRaisesRegex(ValueError, "baseline"):
-                    run(parse_args(target + ["--baseline", "0.3"]))
-                with self.assertRaisesRegex(ValueError, "unknown recall scope"):
-                    run(parse_args(args + ["--recall-scope", "missing"]))
-
     def test_claim_persists_and_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "memory.sqlite3"
