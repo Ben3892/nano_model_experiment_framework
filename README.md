@@ -2,6 +2,8 @@
 
 用同一个入口运行小模型预训练和 SFT，验证数据、下一 token 损失、验证集评估和 checkpoint 流程。PyTorch 后端复用仓库的 Dense GPT，Pai-Megatron-Patch 后端使用上游 Qwen3 预训练入口构建小型稠密模型。内置实验使用分开的合成训练集和验证集，无需下载模型权重或语料。
 
+单机 GPU 的 Qwen3 预训练、权重转换和 GRPO 后训练入口见下文 [Megatron Bridge 与 verl](#bridge-verl)。
+
 ## PyTorch CPU 实验
 
 在仓库根目录运行。已有 PyTorch 2.6 或更新版本时可以直接执行训练命令。
@@ -206,7 +208,62 @@ python -m src.research.run --demo --workspace runs/replay-transfer --steps 19 --
 
 此设计借鉴 SIM 对优化过程保存理由、预测、观察与评估上下文的做法。这里的决策对象是固定候选集里的训练配比，预测由配对结果和预设规则生成。[Self-Improvement Memory Enables Continual Recursive Self-Improvement](https://arxiv.org/abs/2611.18856)
 
+<a id="bridge-verl"></a>
+
+## 用 Megatron Bridge 预训练，用 verl 做 GRPO 后训练
+
+`scripts/external_train.py` 提供三个可独立运行的入口。示例选用 Qwen3-0.6B，单节点 BF16，预训练 TP=PP=CP=1；增加 GPU 时使用数据并行。Bridge 预训练按 Qwen3 配置随机初始化。导出时从指定 iteration 读取训练权重，使用同架构 HF 参考模型提供配置和 tokenizer。verl 也能直接使用已有的本地 HF causal LM，要求其 tokenizer 支持训练数据的 chat template。
+
+| 入口 | 输入 | 成功产物（相对各自输出目录） |
+| --- | --- | --- |
+| `bridge-pretrain` | 显式选择 `--mock`，或用 Qwen3 tokenizer 预处理的 `.bin/.idx` 前缀 | `checkpoints/iter_NNNNNNN/`，包含 `run_config.yaml` 和分片权重 |
+| `bridge-export` | 上一行的具体 iteration 目录 | `hf/`，包含模型配置、tokenizer、单文件权重或分片及索引 |
+| `verl-grpo` | HF 目录和训练/验证 Parquet | `checkpoints/global_step_N/actor/` 的各 rank 权重、`rollouts/`、`validation/` 和带 reward 指标的控制台日志 |
+
+### 环境与数据
+
+以下路径均从本仓库根目录解释。两套 GPU 软件栈建议放在各自兼容的环境中，使用该环境的 Python 启动相应阶段。普通 CPU 测试只需原有依赖。首次运行 Bridge 配方与转换需要能访问或已缓存 `Qwen/Qwen3-0.6B` 参考模型。
+
+```bash
+git clone --branch v0.7.0 --depth 1 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git ../Megatron-Bridge
+git clone --branch v0.7.0 --depth 1 https://github.com/verl-project/verl.git ../verl
+```
+
+- **Bridge 环境**使用与该 tag 匹配的 NeMo / Megatron Core、CUDA、Transformer Engine、NCCL 和 BF16 GPU。对已配好依赖的 Bridge 容器，可执行 `python -m pip install --no-deps -e ../Megatron-Bridge` 使安装包和 checkout 一致。真实语料用 Megatron-LM 的 `tools/preprocess_data.py` 生成 indexed dataset，tokenizer 与配方一致。当前入口按文档划分 98/1/1，需要足量文档供验证。仓库 Patch smoke 生成的 byte-token 语料有不同的词表。[Bridge 安装](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/v0.7.0#-installation) · [数据准备](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/v0.7.0/docs/training/data-preparation.md)
+- **verl 环境**使用兼容的 PyTorch、Ray、FSDP、vLLM、Datasets 和 PyArrow。在已配好 vLLM 依赖的 verl 容器中执行 `python -m pip install --no-deps -e ../verl`。下例使用官方 GSM8K 转换器，生成包含 chat `prompt`、`data_source=openai/gsm8k` 和 `reward_model.ground_truth` 的 Parquet。默认规则从回答中抽取 `####` 后的答案。有效训练样本应至少覆盖一个全局 batch。[verl 安装](https://github.com/verl-project/verl/blob/v0.7.0/docs/start/install.rst) · [GSM8K 转换器](https://github.com/verl-project/verl/blob/v0.7.0/examples/data_preprocess/gsm8k.py)
+
+```bash
+mkdir -p runs/gsm8k
+python ../verl/examples/data_preprocess/gsm8k.py --local_save_dir "$PWD/runs/gsm8k"
+```
+
+### 启动与衔接
+
+以下为单机单卡的四步 smoke。每个命令加 `--dry-run` 可在普通 Python 环境中只打印 JSON 计划（argv 和预期产物），无需 GPU、上游包或本地输入，也不会创建文件。实际执行时使用新的输出目录，查看 `launch.json`、`training.log` 与通过产物检查后写入的 `summary.json`。断点或失败的目录保留以供排查，重试指定新目录。
+
+```bash
+# 在 Bridge 环境运行。真实语料将 --mock 换为 --data-prefix /data/corpus_text_document
+python scripts/external_train.py bridge-pretrain --bridge-root ../Megatron-Bridge \
+  --mock --steps 4 --seq-len 512 --batch-size 8 --gpus 1 --output runs/bridge-pt
+
+# 同一环境，单进程 CPU 严格导出上一步的第 4 步权重
+python scripts/external_train.py bridge-export --bridge-root ../Megatron-Bridge \
+  --checkpoint runs/bridge-pt/checkpoints/iter_0000004 --output runs/bridge-export
+
+# 在 verl 环境运行。每个 prompt 采样 4 次，FSDP actor + vLLM rollout
+python scripts/external_train.py verl-grpo --model runs/bridge-export/hf \
+  --train-data runs/gsm8k/train.parquet --valid-data runs/gsm8k/test.parquet \
+  --steps 4 --gpus 1 --batch-size 8 --rollouts 4 --output runs/verl-grpo
+```
+
+单机 8 卡可将预训练或 GRPO 的参数改为 `--gpus 8 --batch-size 8`。实际显存需求取决于长度和 rollout 配置。四步 mock 权重用于检查格式和执行链路，通常不足以产生可学习的数学奖励。研究 GRPO 效果可直接把 `--model` 指向有数学作答能力的 HF checkpoint，检查每组 reward 的分布和独立验证集表现。示例消费官方 test split 作验收；调参时应另划 dev 并保留最终盲测集。
+
+本地契约测试用模拟 worker 检查执行参数、父子路径、缺失分片、失败退出与输出目录复用。真实 GPU 作业需分别保留 Bridge 的 loss 与最终 iteration、HF 导出结果、verl 的 rollout/reward 和最终 actor 权重。现有 AutoResearch 继续按固定 Torch RSI 研究协议运行；这三个入口可直接单独调用。
+
+```bash
+python -m unittest discover -s tests -p 'test_external_train.py' -v
+```
+
 ## 后续实现
 
-- 接入 verl，记录 rollout、reward 和训练日志，先跑通可复现的 RL 实验。
 - 增加 OPD 训练，记录 teacher/student、轨迹来源、分词对齐和蒸馏损失配置。
