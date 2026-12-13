@@ -20,12 +20,12 @@ python -m unittest discover -s tests -v
 
 默认每阶段训练 40 步，序列长度 64，global batch size 4，学习率 0.001，seed 42。可通过 `--steps`、`--seq-len`、`--batch-size`、`--lr`、`--seed` 和 `--eval-batches` 调整。SFT 的 `--init-from` 加载同后端的预训练权重并初始化新的优化器。PyTorch 的可学习位置嵌入要求两阶段的序列长度一致。省略 `--init-from` 可单独检查 SFT 的数据和训练路径。
 
-在 PyTorch 2.7.1 CPU 上运行默认实验得到以下合成验证集 loss。
+在 PyTorch 2.14.1 CPU（token-level 损失与确定性无放回验证）上运行默认实验得到以下合成验证集 loss。
 
 | 阶段 | 初始 | 40 步后 |
 | --- | ---: | ---: |
-| 预训练 | 5.5799 | 1.4930 |
-| SFT，加载预训练权重 | 2.5277 | 0.0341 |
+| 预训练 | 5.5768 | 1.4867 |
+| SFT，加载预训练权重 | 2.5162 | 0.0350 |
 
 ## Pai-Megatron-Patch A800 实验
 
@@ -54,7 +54,8 @@ bash scripts/a800_smoke.sh ../Pai-Megatron-Patch runs/patch-prepare prepare
 
 # 目标节点执行单卡 4 步/阶段、双卡 DP2 2 步/阶段
 CUDA_VISIBLE_DEVICES=0,1 bash scripts/a800_smoke.sh ../Pai-Megatron-Patch runs/a800-smoke all
-# 已分配一张卡时，可把 all 换成 single。也可单独执行 dp2。
+# 已分配一张卡时，可把 all 换成 single、flash 或 fused；也可单独执行 dp2。
+CUDA_VISIBLE_DEVICES=0 bash scripts/a800_smoke.sh ../Pai-Megatron-Patch runs/a800-flash flash
 ```
 
 各模式使用新输出目录。`prepare` 生成输入、tokenizer 和 `launch.json`，`summary.json` 标记为 `prepared`。实际 GPU smoke 检查 world size 和 DP 拓扑、连续且有限的 train loss、最终 valid loss、零 skipped/nan、`latest_checkpointed_iteration.txt` 及 `iter_*/` 下的 `common.pt`、`.metadata`、`*.distcp` 和 `metadata.json`。后者声明分片后端 `torch_dist`，适配器按锁定版本检查分片与公共存储后端及版本。热启还须看到日志读取指定父目录和 iteration，并成功将 SFT 计数重置为 0。失败先查 `*.console.log` 和运行目录的 `megatron.log`。初始化失败时核对 CUDA、TE 与 NCCL，权重加载失败时核对 `launch.json` 的 tokenizer、父 checkpoint 路径和迭代号。真实 A800 验收需在目标环境运行。
@@ -80,7 +81,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/a800_smoke.sh ../Pai-Megatron-Patch runs/pro
 
 ## RSI 递归自训练
 
-使用 Python 3.11 或更新版本。CPU demo 先用固定的算术样本训练种子模型，再用当前晋级 checkpoint 采样。控制器用整数答案判分，混入 replay，复用现有训练入口做下一轮 SFT，并在独立的 dev 集上决定是否晋级。
+使用 Python 3.10 或更新版本。CPU demo 先用固定的算术样本训练种子模型，再用当前晋级 checkpoint 采样。控制器用整数答案判分，混入 replay，复用现有训练入口做下一轮 SFT，并在独立的 dev 集上决定是否晋级。
 
 ```bash
 python -m src.rsi.run_round --demo --rounds 2 --output runs/rsi-demo
@@ -216,9 +217,10 @@ python -m src.research.run --demo --workspace runs/replay-transfer --steps 19 --
 
 | 入口 | 输入 | 成功产物（相对各自输出目录） |
 | --- | --- | --- |
-| `bridge-pretrain` | 显式选择 `--mock`，或用 Qwen3 tokenizer 预处理的 `.bin/.idx` 前缀 | `checkpoints/iter_NNNNNNN/`，包含 `run_config.yaml` 和分片权重 |
-| `bridge-export` | 上一行的具体 iteration 目录 | `hf/`，包含模型配置、tokenizer、单文件权重或分片及索引 |
-| `verl-grpo` | HF 目录和训练/验证 Parquet | `checkpoints/global_step_N/actor/` 的各 rank 权重、`rollouts/`、`validation/` 和带 reward 指标的控制台日志 |
+| `bridge-pretrain` | 显式选择 `--mock`，或用 Qwen3 tokenizer 预处理的 `.bin/.idx` 前缀 | `checkpoints/iter_NNNNNNN/`（含 `run_config.yaml` 和分片权重）及带解析 loss 指标的 `summary.json` |
+| `bridge-export` | 上一行的具体 iteration 目录（支持 `--hf-model` 指定离线本地 HF 目录） | `hf/`，包含模型配置、tokenizer、单文件权重或分片及索引 |
+| `verl-grpo` | HF 目录和训练/验证 Parquet | `checkpoints/global_step_N/actor/` 的各 rank 权重、`rollouts/`、`validation/` 和带 reward 指标的控制台日志及 `summary.json` |
+| `verl-opd` | 词表对齐的 HF teacher/student 目录和训练/验证 Parquet | 同上 actor/`rollouts/`/`validation/` 产物，及记录五大 OPD 契约与蒸馏指标的 `summary.json` |
 
 ### 环境与数据
 
@@ -244,26 +246,58 @@ python ../verl/examples/data_preprocess/gsm8k.py --local_save_dir "$PWD/runs/gsm
 ```bash
 # 在 Bridge 环境运行。真实语料将 --mock 换为 --data-prefix /data/corpus_text_document
 python scripts/external_train.py bridge-pretrain --bridge-root ../Megatron-Bridge \
-  --mock --steps 4 --seq-len 512 --batch-size 8 --gpus 1 --output runs/bridge-pt
+  --mock --steps 4 --seq-len 512 --batch-size 8 --gpus 1 --seed 42 --output runs/bridge-pt
 
-# 同一环境，单进程 CPU 严格导出上一步的第 4 步权重
+# 同一环境，单进程 CPU 严格导出上一步的第 4 步权重（离线集群可传本地目录给 --hf-model）
 python scripts/external_train.py bridge-export --bridge-root ../Megatron-Bridge \
+  --hf-model Qwen/Qwen3-0.6B \
   --checkpoint runs/bridge-pt/checkpoints/iter_0000004 --output runs/bridge-export
 
 # 在 verl 环境运行。每个 prompt 采样 4 次，FSDP actor + vLLM rollout
 python scripts/external_train.py verl-grpo --model runs/bridge-export/hf \
   --train-data runs/gsm8k/train.parquet --valid-data runs/gsm8k/test.parquet \
-  --steps 4 --gpus 1 --batch-size 8 --rollouts 4 --output runs/verl-grpo
+  --steps 4 --gpus 1 --batch-size 8 --rollouts 4 --seed 42 --output runs/verl-grpo
+
+# 在 verl 环境运行 OPD 在线策略蒸馏（启动前强制校验 teacher/student tokenizer 对齐）
+python scripts/external_train.py verl-opd --teacher-model /path/to/teacher-hf \
+  --student-model runs/bridge-export/hf \
+  --train-data runs/gsm8k/train.parquet --valid-data runs/gsm8k/test.parquet \
+  --steps 4 --gpus 1 --batch-size 8 --rollouts 4 --objective reverse_kl \
+  --temperature 1.0 --sft-alpha 0.0 --seed 42 --output runs/verl-opd
+
+# 无 GPU 时一键打印四段 dry-run 计划；GPU 节点可将 dry-run 换为 bridge / grpo / opd / all
+bash scripts/gpu_smoke.sh runs/gpu-smoke dry-run
 ```
 
 单机 8 卡可将预训练或 GRPO 的参数改为 `--gpus 8 --batch-size 8`。实际显存需求取决于长度和 rollout 配置。四步 mock 权重用于检查格式和执行链路，通常不足以产生可学习的数学奖励。研究 GRPO 效果可直接把 `--model` 指向有数学作答能力的 HF checkpoint，检查每组 reward 的分布和独立验证集表现。示例消费官方 test split 作验收；调参时应另划 dev 并保留最终盲测集。
 
-本地契约测试用模拟 worker 检查执行参数、父子路径、缺失分片、失败退出与输出目录复用。真实 GPU 作业需分别保留 Bridge 的 loss 与最终 iteration、HF 导出结果、verl 的 rollout/reward 和最终 actor 权重。现有 AutoResearch 继续按固定 Torch RSI 研究协议运行；这三个入口可直接单独调用。
+本地契约测试用模拟 worker 检查执行参数、父子路径、缺失分片、失败退出与输出目录复用。真实 GPU 作业需分别保留 Bridge 的 loss 与最终 iteration、HF 导出结果、verl 的 rollout/reward 和最终 actor 权重。现有 AutoResearch 继续按固定 Torch RSI 研究协议运行；这些外部入口可直接单独调用。
 
 ```bash
 python -m unittest discover -s tests -p 'test_external_train.py' -v
 ```
 
-## 后续实现
+## Sparse MoE 与 OPD（On-Policy Distillation）本地 CPU 实验
 
-- 增加 OPD 训练，记录 teacher/student、轨迹来源、分词对齐和蒸馏损失配置。
+仓库已提供真正的教学级 **Sparse MoE** 模型（Top-K Router、SwiGLU Experts、负载均衡 auxiliary loss、KV Cache）以及端到端 **OPD 在线策略蒸馏**参考实现，均可在本地 CPU 验证并输出统一契约：
+
+```bash
+# Sparse MoE 预训练与 SFT（默认 --arch dense 向下兼容）
+python -m src.train --stage pretrain --arch moe --num-experts 4 --top-k-experts 2 \
+  --aux-loss-coef 0.01 --steps 20 --output runs/moe-pretrain
+python -m src.train --stage sft --arch moe --init-from runs/moe-pretrain/checkpoint.pt \
+  --steps 20 --output runs/moe-sft
+
+# 完整断点续训（保存并恢复 optimizer / scheduler / RNG / 数据采样器状态）
+python -m src.train --stage pretrain --steps 4 --output runs/pt-step4
+python -m src.train --stage pretrain --resume-from runs/pt-step4/checkpoint.pt \
+  --steps 4 --output runs/pt-step8
+
+# OPD 在线策略蒸馏（冻结 teacher -> 蒸馏至较小 student，支持 reverse_kl / forward_kl / jsd）
+python -m src.opd.run_opd --teacher-checkpoint runs/torch-sft/checkpoint.pt \
+  --student-num-layers 1 --student-hidden-size 64 --student-intermediate-size 128 \
+  --student-num-heads 2 --trajectory-mode student_on_policy --objective reverse_kl \
+  --steps 20 --output runs/opd-cpu
+```
+
+`runs/opd-cpu` 会落盘 `opd_config.json`、`metrics.jsonl`、`checkpoint.pt` 与 `summary.json`，完整记录 `teacher`、`student`、`trajectory_source`、`tokenizer_alignment` 和 `distillation_loss` 五类契约，并在训练结束后断言 teacher 权重逐字节不变。详见改造实施与验收记录 [docs/implementation.md](docs/implementation.md)。

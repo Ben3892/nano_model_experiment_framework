@@ -118,7 +118,12 @@ class CausalSelfAttention(nn.Module):
         )
         self.residual_dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        past_key_value: Optional[tuple[Tensor, Tensor]] = None,
+        use_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[Tensor, Tensor]]:
         batch_size, seq_len, hidden_size = x.shape
 
         qkv = self.qkv_proj(x).view(
@@ -130,20 +135,50 @@ class CausalSelfAttention(nn.Module):
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
 
+        past_len = 0
+        if past_key_value is not None:
+            past_key, past_value = past_key_value
+            past_len = past_key.size(2)
+            key = torch.cat((past_key, key), dim=2)
+            value = torch.cat((past_value, value), dim=2)
+        total_len = key.size(2)
+
         if hasattr(F, "scaled_dot_product_attention"):
-            attended = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=None,
-                dropout_p=self.dropout if self.training else 0.0,
-                is_causal=True,
-            )
+            if past_len == 0:
+                attended = F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    attn_mask=None,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=True,
+                )
+            elif seq_len == 1:
+                attended = F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    attn_mask=None,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=False,
+                )
+            else:
+                q_pos = torch.arange(past_len, total_len, device=x.device)
+                k_pos = torch.arange(total_len, device=x.device)
+                causal_mask = q_pos[:, None] >= k_pos[None, :]
+                attended = F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    attn_mask=causal_mask,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=False,
+                )
         else:  # pragma: no cover - 仅供 PyTorch 2.0 以下版本使用
             scores = (query @ key.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            causal_mask = torch.ones(
-                seq_len, seq_len, device=x.device, dtype=torch.bool
-            ).tril()
+            q_pos = torch.arange(past_len, total_len, device=x.device)
+            k_pos = torch.arange(total_len, device=x.device)
+            causal_mask = q_pos[:, None] >= k_pos[None, :]
             scores = scores.masked_fill(~causal_mask, float("-inf"))
             attention_weights = F.softmax(scores, dim=-1)
             attention_weights = F.dropout(
@@ -155,7 +190,10 @@ class CausalSelfAttention(nn.Module):
         attended = attended.transpose(1, 2).contiguous().view(
             batch_size, seq_len, hidden_size
         )
-        return self.residual_dropout(self.out_proj(attended))
+        output = self.residual_dropout(self.out_proj(attended))
+        if use_cache:
+            return output, (key, value)
+        return output
 
 
 class DenseFeedForward(nn.Module):
@@ -193,9 +231,27 @@ class DenseTransformerBlock(nn.Module):
         self.ffn_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.ffn = DenseFeedForward(config)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        past_key_value: Optional[tuple[Tensor, Tensor]] = None,
+        use_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[Tensor, Tensor]]:
         # Pre-Norm + residual：深层网络通常比 Post-Norm 更容易稳定训练。
-        x = x + self.attention(self.attention_norm(x))
+        if use_cache:
+            attn_out, present = self.attention(
+                self.attention_norm(x),
+                past_key_value=past_key_value,
+                use_cache=True,
+            )
+            x = x + attn_out
+            x = x + self.ffn(self.ffn_norm(x))
+            return x, present
+        x = x + self.attention(
+            self.attention_norm(x),
+            past_key_value=past_key_value,
+            use_cache=False,
+        )
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
@@ -248,7 +304,12 @@ class DenseGPT(nn.Module):
             nn.init.normal_(block.attention.out_proj.weight, mean=0.0, std=std)
             nn.init.normal_(block.ffn.down_proj.weight, mean=0.0, std=std)
 
-    def forward(self, input_ids: Tensor) -> Tensor:
+    def forward(
+        self,
+        input_ids: Tensor,
+        past_key_values: Optional[list[tuple[Tensor, Tensor]]] = None,
+        use_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, list[tuple[Tensor, Tensor]]]:
         if input_ids.ndim != 2:
             raise ValueError(
                 "input_ids 必须是 (batch_size, sequence_length) 的二维张量"
@@ -259,21 +320,44 @@ class DenseGPT(nn.Module):
         _, seq_len = input_ids.shape
         if seq_len == 0:
             raise ValueError("sequence_length 必须大于 0")
-        if seq_len > self.config.max_seq_len:
+
+        past_len = 0
+        if past_key_values is not None:
+            if len(past_key_values) != len(self.blocks):
+                raise ValueError(
+                    f"past_key_values 层数 {len(past_key_values)} 与模型层数 {len(self.blocks)} 不匹配"
+                )
+            past_len = past_key_values[0][0].size(2)
+
+        total_len = past_len + seq_len
+        if total_len > self.config.max_seq_len:
             raise ValueError(
-                f"输入长度 {seq_len} 超过 max_seq_len={self.config.max_seq_len}"
+                f"输入长度 {total_len} 超过 max_seq_len={self.config.max_seq_len}"
             )
 
-        positions = torch.arange(seq_len, device=input_ids.device)
+        positions = torch.arange(past_len, total_len, device=input_ids.device)
         hidden_states = self.token_embedding(input_ids)
         hidden_states = hidden_states + self.position_embedding(positions)
         hidden_states = self.embedding_dropout(hidden_states)
 
-        for block in self.blocks:
-            hidden_states = block(hidden_states)
+        presents: list[tuple[Tensor, Tensor]] = []
+        for idx, block in enumerate(self.blocks):
+            layer_past = past_key_values[idx] if past_key_values is not None else None
+            if use_cache:
+                hidden_states, present = block(
+                    hidden_states, past_key_value=layer_past, use_cache=True
+                )
+                presents.append(present)
+            else:
+                hidden_states = block(
+                    hidden_states, past_key_value=layer_past, use_cache=False
+                )
 
         hidden_states = self.final_norm(hidden_states)
-        return self.lm_head(hidden_states)
+        logits = self.lm_head(hidden_states)
+        if use_cache:
+            return logits, presents
+        return logits
 
     @torch.no_grad()
     def generate(
@@ -282,30 +366,83 @@ class DenseGPT(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: Optional[int] = None,
+        max_token_id: Optional[int] = None,
+        eos_token_id: Optional[int] = None,
+        use_cache: bool = True,
     ) -> Tensor:
-        """使用温度采样和可选 top-k 过滤自回归生成 token。"""
+        """使用 KV Cache、EOS 早停、贪心或温度/top-k 采样自回归生成 token。"""
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens 不能小于 0")
-        if temperature <= 0:
-            raise ValueError("temperature 必须大于 0")
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature 必须为有限非负数")
         if top_k is not None and top_k <= 0:
             raise ValueError("top_k 必须大于 0")
+        if max_token_id is not None and not 0 <= max_token_id < self.config.vocab_size:
+            raise ValueError(
+                f"max_token_id 必须位于 [0, {self.config.vocab_size - 1}] 区间"
+            )
+        if eos_token_id is not None and not 0 <= eos_token_id < self.config.vocab_size:
+            raise ValueError(
+                f"eos_token_id 必须位于 [0, {self.config.vocab_size - 1}] 区间"
+            )
 
-        for _ in range(max_new_tokens):
-            # 绝对位置嵌入只能覆盖 max_seq_len，因此仅保留最近的上下文。
-            context = input_ids[:, -self.config.max_seq_len :]
-            next_token_logits = self(context)[:, -1, :] / temperature
+        if max_new_tokens == 0:
+            return input_ids
 
-            if top_k is not None:
-                k = min(top_k, next_token_logits.size(-1))
-                threshold = torch.topk(next_token_logits, k).values[:, [-1]]
-                next_token_logits = next_token_logits.masked_fill(
-                    next_token_logits < threshold, float("-inf")
-                )
+        ended = (
+            torch.zeros(input_ids.size(0), 1, dtype=torch.bool, device=input_ids.device)
+            if eos_token_id is not None
+            else None
+        )
+        past_key_values: Optional[list[tuple[Tensor, Tensor]]] = None
 
-            probabilities = F.softmax(next_token_logits, dim=-1)
-            next_token = torch.multinomial(probabilities, num_samples=1)
+        for step in range(max_new_tokens):
+            if use_cache:
+                if step == 0:
+                    context = input_ids[:, -self.config.max_seq_len :]
+                    logits, past_key_values = self(context, use_cache=True)
+                elif (
+                    past_key_values is not None
+                    and past_key_values[0][0].size(2) < self.config.max_seq_len
+                ):
+                    logits, past_key_values = self(
+                        input_ids[:, -1:],
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+                else:
+                    # 上下文触及绝对位置嵌入上限，裁窗回退重算。
+                    past_key_values = None
+                    context = input_ids[:, -self.config.max_seq_len :]
+                    logits = self(context, use_cache=False)
+            else:
+                context = input_ids[:, -self.config.max_seq_len :]
+                logits = self(context, use_cache=False)
+
+            next_token_logits = logits[:, -1, :]
+            if max_token_id is not None:
+                next_token_logits = next_token_logits[:, : max_token_id + 1]
+
+            if temperature == 0:
+                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+            else:
+                next_token_logits = next_token_logits / temperature
+                if top_k is not None:
+                    k = min(top_k, next_token_logits.size(-1))
+                    threshold = torch.topk(next_token_logits, k).values[:, [-1]]
+                    next_token_logits = next_token_logits.masked_fill(
+                        next_token_logits < threshold, float("-inf")
+                    )
+                probabilities = F.softmax(next_token_logits, dim=-1)
+                next_token = torch.multinomial(probabilities, num_samples=1)
+
+            if ended is not None:
+                next_token = next_token.masked_fill(ended, eos_token_id)
+                ended = ended | next_token.eq(eos_token_id)
+
             input_ids = torch.cat((input_ids, next_token), dim=1)
+            if ended is not None and ended.all():
+                break
 
         return input_ids
 

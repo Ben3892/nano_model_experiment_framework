@@ -5,9 +5,11 @@ import hashlib
 import json
 import unicodedata
 
-from ..experiment_data import sft_example, sft_prompt_tokens
+from ..experiment_data import byte_tokens, sft_example, sft_prompt_tokens
+from .evaluate import get_verifier
 
 SPLITS = ("rollout", "replay", "monitor", "dev", "blind")
+MAX_REPLAY_CYCLES = 256
 
 
 def write_jsonl(path, rows):
@@ -16,7 +18,8 @@ def write_jsonl(path, rows):
             file.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def load_splits(directory, seq_len, max_new_tokens):
+def load_splits(directory, seq_len, max_new_tokens, verifier="integer"):
+    active_verifier = get_verifier(verifier)
     seen_ids, seen_prompts, family_splits = set(), set(), {}
     splits, hashes = {}, {}
     for split in SPLITS:
@@ -24,20 +27,29 @@ def load_splits(directory, seq_len, max_new_tokens):
         raw = path.read_bytes()
         hashes[split] = hashlib.sha256(raw).hexdigest()
         questions = []
-        for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: invalid UTF-8") from error
+        for number, line in enumerate(text.splitlines(), 1):
             if not line.strip():
                 continue
-            question = json.loads(line)
             location = f"{path}:{number}"
+            try:
+                question = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{location}: invalid JSON") from error
             if (
                 not isinstance(question, dict)
                 or any(
                     not isinstance(question.get(key), str) or not question[key].strip()
                     for key in ("id", "family", "prompt")
                 )
-                or type(question.get("answer")) is not int
+                or not active_verifier.validate_answer(question.get("answer"))
             ):
-                raise ValueError(f"{location}: expected id, family, prompt and integer answer")
+                raise ValueError(
+                    f"{location}: expected id, family, prompt and valid answer for verifier {active_verifier.name!r}"
+                )
             question = {key: question[key] for key in ("id", "family", "prompt", "answer")}
             prompt_key = " ".join(unicodedata.normalize("NFKC", question["prompt"]).casefold().split())
             if question["id"] in seen_ids or prompt_key in seen_prompts:
@@ -47,9 +59,10 @@ def load_splits(directory, seq_len, max_new_tokens):
                 raise ValueError(f"{location}: question family appears in multiple splits")
             seen_ids.add(question["id"])
             seen_prompts.add(prompt_key)
+            answer_bytes = len(byte_tokens(unicodedata.normalize("NFC", str(question["answer"]))))
             if split in ("rollout", "dev", "blind") and (
                 len(sft_prompt_tokens(question["prompt"])) + max_new_tokens > seq_len
-                or len(str(question["answer"])) + 1 > max_new_tokens
+                or answer_bytes + 1 > max_new_tokens
             ):
                 raise ValueError(f"{location}: prompt or answer does not fit decoding budget")
             sft_example(as_sft(question), seq_len)
@@ -64,16 +77,29 @@ def as_sft(question):
     return {"prompt": question["prompt"], "response": str(question["answer"])}
 
 
-def select_sft(questions, rollouts, replay, replay_fraction, seed, max_fresh_tokens):
+def select_sft(
+    questions,
+    rollouts,
+    replay,
+    replay_fraction,
+    seed,
+    max_fresh_tokens,
+    max_replay_cycles=MAX_REPLAY_CYCLES,
+):
     """Retain up to two unique correct responses per question."""
+    if max_replay_cycles < 1:
+        raise ValueError("max_replay_cycles must be positive")
     correct = {question["id"]: [] for question in questions}
     attempts, successes = Counter(), Counter()
     for row in rollouts:
-        attempts[row["id"]] += 1
+        qid = row["id"]
+        if qid not in correct:
+            raise ValueError(f"unknown rollout question ID: {qid}")
+        attempts[qid] += 1
         if row["result"] != "correct":
             continue
-        successes[row["id"]] += 1
-        candidates = correct[row["id"]]
+        successes[qid] += 1
+        candidates = correct[qid]
         response = unicodedata.normalize("NFC", row["response"].strip())
         if response not in candidates and len(candidates) < 2:
             candidates.append(response)
@@ -82,7 +108,8 @@ def select_sft(questions, rollouts, replay, replay_fraction, seed, max_fresh_tok
     # Keep split order when it all fits to make sampling reproducible.
     ordered = sorted(
         enumerate(questions),
-        key=lambda item: successes[item[1]["id"]] == attempts[item[1]["id"]],
+        key=lambda item: attempts[item[1]["id"]] > 0
+        and successes[item[1]["id"]] == attempts[item[1]["id"]],
     )
     selected, fresh_tokens = [], 0
     for variant in range(2):
@@ -98,22 +125,44 @@ def select_sft(questions, rollouts, replay, replay_fraction, seed, max_fresh_tok
     fresh = [row for _, _, row in sorted(selected)]
     target_replay_tokens = round(fresh_tokens * replay_fraction / (1 - replay_fraction))
     replay_tokens, replay_rows = 0, []
-    offset = seed % len(replay)
-    for question in replay[offset:] + replay[:offset]:
-        row = as_sft(question)
-        cost = len(row["response"].encode("utf-8")) + 1
-        if replay_tokens + cost <= target_replay_tokens:
-            replay_rows.append(row)
-            replay_tokens += cost
+    replay_cycles = 0
+    replay_capped = False
+    if target_replay_tokens > 0 and replay:
+        replay_pool = []
+        for question in replay:
+            row = as_sft(question)
+            replay_pool.append((row, len(row["response"].encode("utf-8")) + 1))
+        min_cost = min(cost for _, cost in replay_pool)
+        while replay_tokens + min_cost <= target_replay_tokens:
+            if replay_cycles >= max_replay_cycles:
+                replay_capped = True
+                break
+            offset = (seed + replay_cycles) % len(replay_pool)
+            added = False
+            for row, cost in replay_pool[offset:] + replay_pool[:offset]:
+                if replay_tokens + cost <= target_replay_tokens:
+                    replay_rows.append(row)
+                    replay_tokens += cost
+                    added = True
+            if not added:
+                break
+            replay_cycles += 1
+    elif target_replay_tokens > 0:
+        replay_capped = True
     stats = {
         "positive_prompts": len({index for index, _, _ in selected}),
         "zero_correct_prompts": sum(successes[row["id"]] == 0 for row in questions),
-        "always_correct_prompts": sum(successes[row["id"]] == attempts[row["id"]] for row in questions),
+        "always_correct_prompts": sum(
+            attempts[row["id"]] > 0 and successes[row["id"]] == attempts[row["id"]]
+            for row in questions
+        ),
         "total_prompts": len(questions),
         "fresh_examples": len(fresh),
         "fresh_supervised_tokens": fresh_tokens,
         "replay_examples": len(replay_rows),
         "replay_supervised_tokens": replay_tokens,
+        "replay_cycles": replay_cycles,
+        "replay_capped": replay_capped,
         "target_replay_fraction": replay_fraction,
         "actual_replay_fraction": replay_tokens / max(1, fresh_tokens + replay_tokens),
     }

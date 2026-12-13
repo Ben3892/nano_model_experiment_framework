@@ -7,11 +7,14 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import unicodedata
 
 import torch
 
+from .contracts import SCHEMA_VERSION, CheckpointRef
 from .experiment_data import CHAT_TEMPLATE, EOS, SPECIAL_TOKENS, VOCAB_SIZE, byte_tokens
+from .utils import run_managed_process, strip_ansi
 
 CORE = Path("backends/megatron/Megatron-LM-250624")
 ENTRYPOINT = Path("examples/qwen3/pretrain_qwen.py")
@@ -23,6 +26,14 @@ TRAIN_LINE = re.compile(
 )
 TRAIN_LOSS = re.compile(r"\blm loss:\s*(\S+)")
 VALID_LINE = re.compile(r"validation loss at iteration (\d+) on validation set.*?lm loss value:\s*(\S+)")
+PARAM_COUNT_RE = re.compile(
+    r"(?:number of parameters on \(tensor, pipeline\) model parallel rank \(0, 0\)|number of parameters):\s*([0-9,]+)",
+    re.IGNORECASE,
+)
+PARAM_BILLIONS_RE = re.compile(
+    r"total number of parameters in billions:\s*([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
 
 
 def checkpoint_files(root, expected_iteration=None):
@@ -113,7 +124,10 @@ def write_tokenizer(directory):
 
 def write_indexed_data(args, rows):
     # Use the index writer from the same submodule as the training entry point.
-    sys.path.insert(0, str(args.patch_root / CORE))
+    core_path = str(args.patch_root / CORE)
+    inserted = core_path not in sys.path
+    if inserted:
+        sys.path.insert(0, core_path)
     try:
         from megatron.core.datasets.indexed_dataset import IndexedDatasetBuilder
         import numpy as np
@@ -127,7 +141,8 @@ def write_indexed_data(args, rows):
                 builder.end_document()
             builder.finalize(str(prefix.with_suffix(".idx")))
     finally:
-        sys.path.pop(0)
+        if inserted and core_path in sys.path:
+            sys.path.remove(core_path)
 
 
 def write_sft_data(directory, rows):
@@ -142,20 +157,38 @@ def write_sft_data(directory, rows):
                 file.write(json.dumps(example, ensure_ascii=False) + "\n")
 
 
-def model_arguments(seq_len, tokenizer):
-    return [
-        "--num-layers", "2", "--hidden-size", "128", "--num-attention-heads", "4",
-        "--ffn-hidden-size", "256", "--kv-channels", "32",
+def model_arguments(
+    seq_len,
+    tokenizer,
+    *,
+    num_layers=2,
+    hidden_size=128,
+    intermediate_size=256,
+    num_heads=4,
+    attention_backend="unfused",
+    enable_fusion=False,
+):
+    if hidden_size % num_heads != 0:
+        raise ValueError("hidden_size must be divisible by num_heads")
+    kv_channels = hidden_size // num_heads
+    args = [
+        "--num-layers", str(num_layers), "--hidden-size", str(hidden_size),
+        "--num-attention-heads", str(num_heads),
+        "--ffn-hidden-size", str(intermediate_size), "--kv-channels", str(kv_channels),
         "--seq-length", str(seq_len), "--max-position-embeddings", str(seq_len),
         "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--tokenizer-type", "NullTokenizer", "--vocab-size", str(VOCAB_SIZE),
         "--patch-tokenizer-type", "Qwen3Tokenizer", "--padded-vocab-size", str(PADDED_VOCAB_SIZE),
-        "--transformer-impl", "transformer_engine", "--attention-backend", "unfused", "--bf16",
+        "--transformer-impl", "transformer_engine", "--attention-backend", attention_backend, "--bf16",
         "--swiglu", "--normalization", "RMSNorm", "--norm-epsilon", "1e-6", "--qk-layernorm",
         "--position-embedding-type", "rope", "--rotary-base", "1000000", "--disable-bias-linear",
-        "--no-rope-fusion", "--no-masked-softmax-fusion", "--no-gradient-accumulation-fusion",
-        "--load", str(tokenizer), "--ckpt-format", "torch_dist",
     ]
+    if not enable_fusion:
+        args.extend([
+            "--no-rope-fusion", "--no-masked-softmax-fusion", "--no-gradient-accumulation-fusion",
+        ])
+    args.extend(["--load", str(tokenizer), "--ckpt-format", "torch_dist"])
+    return args
 
 
 def warmstart_arguments(root, iteration):
@@ -169,15 +202,28 @@ def launch_prefix(nproc):
 def build_command(args, tokenizer, checkpoint):
     command = [
         *launch_prefix(args.nproc_per_node), str(args.patch_root / ENTRYPOINT),
-        *model_arguments(args.seq_len, tokenizer),
+        *model_arguments(
+            args.seq_len,
+            tokenizer,
+            num_layers=getattr(args, "num_layers", 2),
+            hidden_size=getattr(args, "hidden_size", 128),
+            intermediate_size=getattr(args, "intermediate_size", 256),
+            num_heads=getattr(args, "num_heads", 4),
+            attention_backend=getattr(args, "attention_backend", "unfused"),
+            enable_fusion=getattr(args, "enable_fusion", False),
+        ),
         "--micro-batch-size", str(args.batch_size // args.nproc_per_node),
         "--global-batch-size", str(args.batch_size),
         "--train-iters", str(args.steps), "--eval-iters", str(args.eval_batches),
         "--eval-interval", str(args.steps + 1), "--log-interval", "1", "--num-workers", "0",
-        "--lr", str(args.lr), "--lr-decay-style", "constant", "--seed", str(args.seed),
+        "--lr", str(args.lr), "--lr-decay-style", getattr(args, "lr_schedule", "constant"),
+        "--seed", str(args.seed),
         "--weight-decay", "0.01", "--clip-grad", "1.0",
         "--save", str(checkpoint), "--save-interval", str(args.steps),
     ]
+    warmup = getattr(args, "warmup_steps", 0)
+    if warmup > 0:
+        command += ["--lr-warmup-iters", str(warmup)]
     if args.stage == "pretrain":
         command += [
             "--train-mode", "pretrain", "--dataset", "MMAP",
@@ -197,7 +243,7 @@ def build_command(args, tokenizer, checkpoint):
     return command
 
 
-def launch_environment(patch_root):
+def launch_environment(patch_root, *, attention_backend="unfused"):
     paths = [str(patch_root), str(patch_root / CORE)]
     if os.environ.get("PYTHONPATH"):
         paths.append(os.environ["PYTHONPATH"])
@@ -205,25 +251,59 @@ def launch_environment(patch_root):
         "PYTHONPATH": os.pathsep.join(paths),
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",
         "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
-        "NVTE_FLASH_ATTN": "0",
-        "NVTE_FUSED_ATTN": "0",
-        "NVTE_UNFUSED_ATTN": "1",
+        "NVTE_FLASH_ATTN": "1" if attention_backend == "flash" else "0",
+        "NVTE_FUSED_ATTN": "1" if attention_backend == "fused" else "0",
+        "NVTE_UNFUSED_ATTN": "1" if attention_backend == "unfused" else "0",
     }
 
 
 def check_warmstart(log, root, iteration):
-    loading = f"loading distributed checkpoint from {root} at iteration {iteration}"
-    loaded = f"successfully loaded checkpoint from {root} ["
-    with log.open(encoding="utf-8", errors="replace") as file:
+    root_pattern = re.escape(str(root))
+    loading_re = re.compile(
+        rf"(?:^|[\s:\]])loading distributed checkpoint from {root_pattern} at iteration {iteration}(?:\s|$)"
+    )
+    loaded_re = re.compile(
+        rf"(?:^|[\s:\]])successfully loaded checkpoint from {root_pattern}\s+\[[^\]]*\]\s+at iteration 0(?:\s|$)"
+    )
+    with Path(log).open(encoding="utf-8", errors="replace") as file:
         saw_loading = saw_loaded = False
-        for line in file:
-            saw_loading |= line.strip() == loading
-            saw_loaded |= loaded in line and line.rstrip().endswith("at iteration 0")
+        for raw_line in file:
+            line = strip_ansi(raw_line)
+            saw_loading |= bool(loading_re.search(line))
+            saw_loaded |= bool(loaded_re.search(line))
     if not (saw_loading and saw_loaded):
         raise RuntimeError(f"could not confirm warm start from {root} iteration {iteration}; see {log}")
 
 
-def run_patch(args, rows, record):
+def _parse_parameter_count(line):
+    match = PARAM_COUNT_RE.search(line)
+    if match:
+        return int(match.group(1).replace(",", ""))
+    billions = PARAM_BILLIONS_RE.search(line)
+    if billions:
+        return int(round(float(billions.group(1)) * 1_000_000_000))
+    return None
+
+
+def estimate_patch_supervised_tokens(stage, rows, steps, batch_size, seq_len):
+    train_token_slots = steps * batch_size * seq_len
+    if stage == "pretrain":
+        return train_token_slots, "estimated_token_slots"
+    train_rows = rows.get("train", [])
+    if not train_rows:
+        return 0, "estimated_cyclic_sft"
+    lengths = [
+        len(byte_tokens(unicodedata.normalize("NFC", row["response"]))) + 1
+        for row in train_rows
+    ]
+    total_examples = steps * batch_size
+    full_cycles, remainder = divmod(total_examples, len(lengths))
+    total = full_cycles * sum(lengths) + sum(lengths[:remainder])
+    return total, "estimated_cyclic_sft"
+
+
+def run_patch(args, rows, record, stdout=None):
+    out_stream = sys.stdout if stdout is None else stdout
     tokenizer = args.output / "tokenizer"
     checkpoint = args.output / "checkpoint"
     write_tokenizer(tokenizer)
@@ -232,53 +312,74 @@ def run_patch(args, rows, record):
     else:
         write_sft_data(args.output / "patch-data", rows)
     command = build_command(args, tokenizer, checkpoint)
-    environment = launch_environment(args.patch_root)
+    attention_backend = getattr(args, "attention_backend", "unfused")
+    environment = launch_environment(args.patch_root, attention_backend=attention_backend)
     (args.output / "launch.json").write_text(
         json.dumps({"argv": command, "env": environment}, indent=2) + "\n", encoding="utf-8"
     )
     if args.prepare_only:
-        print(shlex.join(command))
+        print(shlex.join(command), file=out_stream)
         return {"status": "prepared"}
 
     logfile = args.output / "megatron.log"
+    started = time.monotonic()
     train_steps = []
+    initial_valid_loss = None
     valid_loss = None
+    parameters = None
     expected_topology = False
-    with logfile.open("w", encoding="utf-8") as log, subprocess.Popen(
-        command, env={**os.environ, **environment}, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-    ) as process:
-        try:
-            for line in process.stdout:
-                log.write(line)
-                log.flush()
-                print(line, end="", flush=True)
-                if f"using world size: {args.nproc_per_node}, data-parallel size: {args.nproc_per_node}," in line:
-                    fields = {field.strip() for field in line.split(",")}
-                    expected_topology = {
-                        "context-parallel size: 1",
-                        "tensor-model-parallel size: 1",
-                        "pipeline-model-parallel size: 1",
-                    }.issubset(fields)
-                match = TRAIN_LINE.search(line)
-                if match:
-                    step, skipped, nan = match.groups()
-                    if int(skipped) or int(nan):
-                        raise RuntimeError(f"Megatron reported a skipped or non-finite step {step}")
-                    loss = TRAIN_LOSS.search(line)
-                    if not loss:
-                        raise RuntimeError(f"Megatron did not log a loss at step {step}")
-                    train_steps.append(int(step))
-                    record(int(step), "train", float(loss[1]))
-                match = VALID_LINE.search(line)
-                if match and int(match[1]) == args.steps:
-                    valid_loss = float(match[2])
-                    record(args.steps, "valid", valid_loss)
-        except BaseException:
-            process.terminate()
-            raise
-        if process.wait():
-            raise RuntimeError(f"Megatron exited with code {process.returncode}; see {logfile}")
+
+    def handle_line(raw_line):
+        nonlocal expected_topology, initial_valid_loss, valid_loss, parameters
+        print(raw_line, end="", file=out_stream, flush=True)
+        line = strip_ansi(raw_line)
+        if parameters is None:
+            parsed_params = _parse_parameter_count(line)
+            if parsed_params is not None:
+                parameters = parsed_params
+        if f"using world size: {args.nproc_per_node}, data-parallel size: {args.nproc_per_node}," in line:
+            fields = {field.strip() for field in line.split(",")}
+            expected_topology = {
+                "context-parallel size: 1",
+                "tensor-model-parallel size: 1",
+                "pipeline-model-parallel size: 1",
+            }.issubset(fields)
+        match = TRAIN_LINE.search(line)
+        if match:
+            step, skipped, nan = match.groups()
+            if int(skipped) or int(nan):
+                raise RuntimeError(f"Megatron reported a skipped or non-finite step {step}")
+            loss = TRAIN_LOSS.search(line)
+            if not loss:
+                raise RuntimeError(f"Megatron did not log a loss at step {step}")
+            train_steps.append(int(step))
+            record(int(step), "train", float(loss[1]))
+        match = VALID_LINE.search(line)
+        if match:
+            iter_num = int(match[1])
+            val = float(match[2])
+            if iter_num == 0:
+                initial_valid_loss = val
+                record(0, "valid", val)
+            elif iter_num == args.steps:
+                valid_loss = val
+                record(args.steps, "valid", valid_loss)
+
+    timeout = getattr(args, "timeout", None)
+    try:
+        returncode = run_managed_process(
+            command,
+            env={**os.environ, **environment},
+            log_path=logfile,
+            timeout=timeout,
+            on_line=handle_line,
+            popen_factory=subprocess.Popen,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"Megatron timed out after {timeout}s; see {logfile}") from error
+
+    if returncode:
+        raise RuntimeError(f"Megatron exited with code {returncode}; see {logfile}")
 
     if not expected_topology:
         raise RuntimeError(f"Megatron did not log the expected DP topology; see {logfile}")
@@ -291,4 +392,39 @@ def run_patch(args, rows, record):
     if args.init_from:
         check_warmstart(logfile, args.init_from, args.init_iteration)
         checkpoint_files(args.init_from, args.init_iteration)
-    return {"steps": args.steps, "valid_loss": valid_loss, "checkpoint": str(checkpoint)}
+    train_token_slots = args.steps * args.batch_size * args.seq_len
+    supervised_tokens, supervised_source = estimate_patch_supervised_tokens(
+        args.stage, rows, args.steps, args.batch_size, args.seq_len,
+    )
+    elapsed = round(time.monotonic() - started, 4)
+    ckpt_ref = CheckpointRef(
+        backend="megatron-patch",
+        format="torch_dist",
+        path=str(checkpoint),
+        step=args.steps,
+        manifest={"tracker": TRACKER, "iteration": args.steps},
+    ).to_dict()
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "backend": "megatron-patch",
+        "stage": args.stage,
+        "status": "completed",
+        "steps": args.steps,
+        "parameters": parameters,
+        "train_token_slots": train_token_slots,
+        "supervised_tokens": supervised_tokens,
+        "supervised_tokens_source": supervised_source,
+        "initial_valid_loss": initial_valid_loss,
+        "valid_loss": valid_loss,
+        "metrics": {
+            "initial_valid_loss": initial_valid_loss,
+            "valid_loss": valid_loss,
+        },
+        "tokens": {
+            "train_token_slots": train_token_slots,
+            "supervised_tokens": supervised_tokens,
+        },
+        "checkpoint": str(checkpoint),
+        "checkpoint_ref": ckpt_ref,
+        "elapsed_seconds": elapsed,
+    }

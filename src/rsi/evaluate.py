@@ -2,6 +2,7 @@
 
 from collections import Counter
 import hashlib
+import math
 from math import comb
 import random
 import re
@@ -12,31 +13,142 @@ import torch
 from ..experiment_data import EOS, SPECIAL_TOKENS, byte_tokens, sft_prompt_tokens
 
 INTEGER = re.compile(r"[+-]?[0-9]+")
+FLOAT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 FINAL = re.compile(r"Final:\s*([+-]?[0-9]+)", re.IGNORECASE)
+FINAL_LINE = re.compile(r"Final:\s*(.+)", re.IGNORECASE)
 
 
-def verify(response, answer, ended=True):
-    if not ended:
-        return "no_eos"
-    text = response.strip()
-    match = FINAL.fullmatch(text.splitlines()[-1]) if text else None
-    number = match[1] if match else text
-    if not INTEGER.fullmatch(number) or len(number) > 128:
-        return "unparseable"
-    return "correct" if int(number) == answer else "wrong"
+def _normalize_text(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def sample(model, questions, count, args, seed):
+class IntegerVerifier:
+    name = "integer"
+
+    def validate_answer(self, answer):
+        return type(answer) is int
+
+    def verify(self, response, answer, ended=True):
+        if not ended:
+            return "no_eos"
+        text = response.strip()
+        match = FINAL.fullmatch(text.splitlines()[-1].strip()) if text else None
+        number = match[1] if match else text
+        if not INTEGER.fullmatch(number) or len(number) > 128:
+            return "unparseable"
+        return "correct" if int(number) == answer else "wrong"
+
+
+class ExactMatchVerifier:
+    name = "exact_match"
+
+    def validate_answer(self, answer):
+        return isinstance(answer, str) and bool(answer.strip())
+
+    def verify(self, response, answer, ended=True):
+        if not ended:
+            return "no_eos"
+        text = response.strip()
+        if not text:
+            return "unparseable"
+        last_line = text.splitlines()[-1].strip()
+        match = FINAL_LINE.fullmatch(last_line)
+        extracted = match[1].strip() if match else text
+        if not extracted:
+            return "unparseable"
+        return "correct" if _normalize_text(extracted) == _normalize_text(str(answer)) else "wrong"
+
+
+class NumericToleranceVerifier:
+    name = "numeric_tol"
+
+    def __init__(self, rel_tol=1e-6, abs_tol=1e-6):
+        self.rel_tol = rel_tol
+        self.abs_tol = abs_tol
+
+    def validate_answer(self, answer):
+        return type(answer) in (int, float) and math.isfinite(answer)
+
+    def verify(self, response, answer, ended=True):
+        if not ended:
+            return "no_eos"
+        text = response.strip()
+        if not text:
+            return "unparseable"
+        last_line = text.splitlines()[-1].strip()
+        match = FINAL_LINE.fullmatch(last_line)
+        candidate = match[1].strip() if match else text
+        if not FLOAT.fullmatch(candidate) or len(candidate) > 128:
+            return "unparseable"
+        value = float(candidate)
+        if not math.isfinite(value):
+            return "unparseable"
+        return (
+            "correct"
+            if math.isclose(value, float(answer), rel_tol=self.rel_tol, abs_tol=self.abs_tol)
+            else "wrong"
+        )
+
+
+VERIFIERS = {
+    "integer": IntegerVerifier,
+    "exact_match": ExactMatchVerifier,
+    "numeric_tol": NumericToleranceVerifier,
+}
+
+
+def register_verifier(name, factory):
+    VERIFIERS[name] = factory
+
+
+def get_verifier(verifier="integer"):
+    if hasattr(verifier, "verify") and callable(verifier.verify):
+        return verifier
+    if verifier not in VERIFIERS:
+        raise ValueError(f"unknown verifier: {verifier!r}")
+    return VERIFIERS[verifier]()
+
+
+def verify(response, answer, ended=True, verifier="integer"):
+    return get_verifier(verifier).verify(response, answer, ended=ended)
+
+
+def count_results(records):
+    counts = Counter(row["result"] for row in records)
+    return dict(sorted(counts.items()))
+
+
+def _model_device(model):
+    device = getattr(model, "device", None)
+    if isinstance(device, (torch.device, str)):
+        return torch.device(device)
+    for accessor in ("parameters", "buffers"):
+        fn = getattr(model, accessor, None)
+        if callable(fn):
+            first = next(fn(), None)
+            if first is not None:
+                return first.device
+    return torch.device("cpu")
+
+
+def sample(model, questions, count, args, seed, verifier=None):
     records = []
     model.eval()
-    with torch.random.fork_rng(devices=[]):
+    active_verifier = get_verifier(verifier if verifier is not None else getattr(args, "verifier", "integer"))
+    device = _model_device(model)
+    rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=rng_devices):
         for question in questions:
             raw_seed = hashlib.sha256(f"{seed}:{question['id']}".encode()).digest()
             torch.manual_seed(int.from_bytes(raw_seed[:8], "big"))
             prefix = sft_prompt_tokens(question["prompt"])
-            inputs = torch.tensor([prefix]).expand(count, -1).contiguous()
+            inputs = torch.tensor([prefix], dtype=torch.long, device=device).expand(count, -1).contiguous()
             output = model.generate(
-                inputs, args.max_new_tokens, temperature=args.temperature, top_k=args.top_k,
+                inputs,
+                args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                max_token_id=EOS,
             )
             for index, tokens in enumerate(output[:, len(prefix):].tolist()):
                 ended = EOS in tokens
@@ -47,13 +159,16 @@ def sample(model, questions, count, args, seed):
                 except (UnicodeError, ValueError):
                     response, result = None, "invalid_bytes"
                 else:
-                    normalized = unicodedata.normalize("NFC", response.strip())
-                    if any(token in normalized for token in SPECIAL_TOKENS):
-                        result = "reserved_token"
-                    elif len(prefix) + len(byte_tokens(normalized)) + 1 > args.seq_len:
-                        result = "too_long"
+                    if not ended:
+                        result = "no_eos"
                     else:
-                        result = verify(response, question["answer"], ended)
+                        normalized = unicodedata.normalize("NFC", response.strip())
+                        if any(token in normalized for token in SPECIAL_TOKENS):
+                            result = "reserved_token"
+                        elif len(prefix) + len(byte_tokens(normalized)) + 1 > args.seq_len:
+                            result = "too_long"
+                        else:
+                            result = active_verifier.verify(response, question["answer"], ended=True)
                 records.append({
                     "id": question["id"], "sample": index, "response": response, "result": result,
                 })

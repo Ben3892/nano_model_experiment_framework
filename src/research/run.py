@@ -1,28 +1,72 @@
 """Plan or run a bounded, matched replay-ratio study and remember the evidence."""
 
 import argparse
-import hashlib
 from importlib.metadata import version
+import inspect
 import json
 import math
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import uuid
 
-from .memory import Memory, comparisons, fingerprint, next_trial, scope_findings
+from ..rsi.evaluate import VERIFIERS
+from ..rsi.run_round import (
+    parse_args as parse_rsi_args,
+    prefix_fingerprint,
+    write_prefix_cache,
+)
+from ..train import torch_config_from_args
+from ..utils import file_sha256, run_managed_process
+from .memory import (
+    DEFAULT_MAX_REGRESSION,
+    DEFAULT_MIN_GAIN,
+    SOURCE_WEIGHT,
+    Memory,
+    blocked_seeds,
+    comparisons,
+    fingerprint,
+    next_trial,
+    scope_findings,
+)
 
 SPLITS = ("rollout", "replay", "monitor", "dev", "blind")
+PROTOCOL_SCHEMA = 2
+STUDY_SOURCE_FILES = (
+    "experiment_data.py",
+    "models/dense_model.py",
+    "rsi/data.py",
+    "rsi/evaluate.py",
+    "rsi/run_round.py",
+    "train.py",
+    "utils.py",
+)
+
+
+class _TerminatedBySigterm(BaseException):
+    """Internal control-flow exception raised on SIGTERM for graceful SQLite cleanup."""
 
 
 def sha256(path):
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+    return file_sha256(path)
+
+
+def study_source_hashes(src_root):
+    return {
+        Path(rel).as_posix(): sha256(src_root / rel)
+        for rel in sorted(STUDY_SOURCE_FILES)
+    }
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _read_jsonl(path):
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def parse_args(argv=None):
@@ -32,8 +76,18 @@ def parse_args(argv=None):
     source.add_argument("--data-dir", type=Path)
     source.add_argument("--list-scopes", action="store_true", help="list saved experiment protocols")
     source.add_argument("--inspect-scope", help="show a saved protocol and its raw experiment records")
-    parser.add_argument("--recall-scope", help="use a previous scope to prioritize fresh target trials")
+    parser.add_argument(
+        "--recall-scope",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="one or more previous scope IDs used to prioritize fresh target trials",
+    )
     parser.add_argument("--init-from", type=Path)
+    parser.add_argument("--backend", choices=("torch", "megatron-patch"), default="torch")
+    parser.add_argument("--patch-root", type=Path, default=None)
+    parser.add_argument("--verifier", choices=tuple(sorted(VERIFIERS)), default="integer")
+    parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--baseline", type=float, default=0.2)
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.1, 0.35, 0.5])
@@ -47,9 +101,25 @@ def parse_args(argv=None):
     parser.add_argument("--train-token-cap-per-trial", type=int, default=20_000)
     parser.add_argument("--generation-token-cap-per-trial", type=int, default=8_000)
     parser.add_argument("--timeout-per-trial", type=int, default=180)
-    parser.add_argument("--min-gain", type=float, default=0.02)
-    parser.add_argument("--max-regression", type=float, default=0.02)
+    parser.add_argument("--min-gain", type=float, default=None)
+    parser.add_argument("--max-regression", type=float, default=None)
+    parser.add_argument("--require-positive-ci", action="store_true")
+    parser.add_argument("--reclaim-stale", type=float, default=None, help="reclaim dead running trials older than N seconds")
+    parser.add_argument("--retry-failed", action="store_true", help="allow retrying previously failed (scope, seed, ratio)")
+    parser.add_argument("--no-prefix-cache", action="store_true", help="disable same-seed bootstrap/rollout prefix reuse")
     args = parser.parse_args(argv)
+    args._min_gain_arg = args.min_gain
+    args._max_regression_arg = args.max_regression
+    if args.min_gain is None:
+        args.min_gain = DEFAULT_MIN_GAIN
+    if args.max_regression is None:
+        args.max_regression = DEFAULT_MAX_REGRESSION
+    if not 0 <= args.min_gain <= 1 or not 0 <= args.max_regression <= 1:
+        parser.error("comparison thresholds must be in [0, 1]")
+    if args.reclaim_stale is not None and (not math.isfinite(args.reclaim_stale) or args.reclaim_stale < 0):
+        parser.error("--reclaim-stale must be a finite non-negative number")
+    if args.recall_scope is not None:
+        args.recall_scope = list(dict.fromkeys(args.recall_scope))
     if args.list_scopes or args.inspect_scope:
         if args.init_from or args.max_trials or args.recall_scope:
             parser.error("memory inspection does not take trial or recall options")
@@ -58,6 +128,11 @@ def parse_args(argv=None):
         parser.error("provide --demo or --data-dir, or inspect existing memory")
     if bool(args.data_dir) != bool(args.init_from):
         parser.error("--data-dir and --init-from must be provided together")
+    if args.backend == "megatron-patch":
+        if args.demo or not args.patch_root:
+            parser.error("--backend megatron-patch requires --data-dir, --init-from and --patch-root")
+    elif args.patch_root:
+        parser.error("--patch-root requires --backend megatron-patch")
     if not all(0.1 <= x <= 0.5 for x in [args.baseline, *args.ratios]):
         parser.error("replay ratios must be between 0.1 and 0.5")
     args.ratios = sorted(set(args.ratios) - {args.baseline})
@@ -65,158 +140,382 @@ def parse_args(argv=None):
     if not args.ratios or min(args.seeds) < 1 or max(args.seeds) >= 2**32 - 10002:
         parser.error("provide at least one non-baseline ratio and valid positive seeds")
     if args.max_trials < 0 or any(getattr(args, key) < 1 for key in (
-        "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
+        "rounds", "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
         "train_token_cap_per_trial", "generation_token_cap_per_trial", "timeout_per_trial",
     )):
         parser.error("budgets and dimensions must be positive; max-trials may be zero")
-    if not 0 <= args.min_gain <= 1 or not 0 <= args.max_regression <= 1:
-        parser.error("comparison thresholds must be in [0, 1]")
     return args
 
 
 def protocol_for(args):
     src = Path(__file__).resolve().parents[1]
+    backend = getattr(args, "backend", "torch")
+    rounds = getattr(args, "rounds", 1)
+    verifier = getattr(args, "verifier", "integer")
+    if backend == "torch" and rounds == 1 and verifier == "integer":
+        study = "rsi_torch_replay_fraction_one_round_dev_only"
+    else:
+        study = f"rsi_{backend}_replay_fraction_{rounds}r_{verifier}_dev_only"
+    config = {
+        key: getattr(args, key) for key in (
+            "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
+            "train_token_cap_per_trial", "generation_token_cap_per_trial",
+        )
+    }
+    if rounds != 1:
+        config["rounds"] = rounds
+    if verifier != "integer":
+        config["verifier"] = verifier
+    if backend != "torch":
+        config["backend"] = backend
     return {
-        "schema": 1,
-        "study": "rsi_torch_replay_fraction_one_round_dev_only",
-        "source_sha256": fingerprint({
-            str(p.relative_to(src)): sha256(p) for p in src.rglob("*.py")
-        }),
+        "schema": PROTOCOL_SCHEMA,
+        "study": study,
+        "source_sha256": fingerprint(study_source_hashes(src)),
         "runtime": {"python": sys.version.split()[0], "torch": version("torch")},
         "demo": args.demo,
         "data": {split: sha256(args.data_dir / f"{split}.jsonl") for split in SPLITS}
         if args.data_dir else None,
-        "init": sha256(args.init_from) if args.init_from else None,
+        "init": sha256(args.init_from) if (args.init_from and args.init_from.is_file()) else (
+            str(args.init_from.resolve()) if args.init_from else None
+        ),
         "baseline": args.baseline,
-        "config": {
-            key: getattr(args, key) for key in (
-                "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
-                "train_token_cap_per_trial", "generation_token_cap_per_trial", "timeout_per_trial",
-                "min_gain", "max_regression",
-            )
-        },
+        "config": config,
     }
 
 
-def run_trial(args, protocol, plan, directory):
-    command = [
-        sys.executable, "-m", "src.rsi.run_round", "--backend", "torch", "--planner", "fixed",
-        "--output", str(directory / "rsi"), "--rounds", "1", "--skip-blind",
+def _prefix_cache_dir(workspace, scope, seed):
+    return Path(workspace) / "prefix_cache" / f"{scope}_{seed}"
+
+
+def _can_use_prefix_cache(args):
+    return (
+        getattr(args, "backend", "torch") == "torch"
+        and getattr(args, "rounds", 1) == 1
+        and not getattr(args, "no_prefix_cache", False)
+    )
+
+
+def _populate_prefix_cache(cache_dir, rsi_root, rsi_argv, args, protocol):
+    if (cache_dir / "prefix_manifest.json").is_file():
+        return
+    run_manifest_path = rsi_root / "run.json"
+    init_meta_path = rsi_root / "initial_checkpoint.json"
+    dev_initial_path = rsi_root / "dev_initial.jsonl"
+    rollouts_path = rsi_root / "round_001" / "rollouts.jsonl"
+    if not all(p.is_file() for p in (run_manifest_path, init_meta_path, dev_initial_path, rollouts_path)):
+        return
+    run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))
+    init_meta = json.loads(init_meta_path.read_text(encoding="utf-8"))
+    ckpt_path = Path(init_meta["path"])
+    if not ckpt_path.is_file():
+        return
+    parsed = parse_rsi_args(rsi_argv)
+    init_sha = None if args.demo else protocol.get("init")
+    fp = prefix_fingerprint(
+        parsed,
+        run_manifest["question_split_sha256"],
+        torch_config_from_args(parsed),
+        init_sha256=init_sha,
+    )
+    bootstrap_tokens = 0
+    seed_summary_path = rsi_root / "seed" / "training" / "summary.json"
+    if seed_summary_path.is_file():
+        bootstrap_tokens = json.loads(seed_summary_path.read_text(encoding="utf-8")).get("supervised_tokens", 0)
+    write_prefix_cache(
+        cache_dir,
+        fp,
+        ckpt_path,
+        dev_initial_path,
+        rsi_root / "dev_initial.samples.jsonl",
+        rollouts_path,
+        bootstrap_supervised_tokens=bootstrap_tokens,
+    )
+
+
+def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
+    backend = getattr(args, "backend", "torch")
+    rounds = getattr(args, "rounds", 1)
+    verifier = getattr(args, "verifier", "integer")
+    rsi_args = [
+        "--backend", backend, "--planner", "fixed",
+        "--output", str(directory / "rsi"), "--rounds", str(rounds), "--skip-blind",
         "--seed", str(plan["seed"]), "--replay-fraction", str(plan["ratio"]),
         "--steps", str(args.steps), "--seq-len", str(args.seq_len), "--samples", str(args.samples),
         "--eval-samples", str(args.eval_samples), "--max-new-tokens", str(args.max_new_tokens),
         "--max-train-tokens", str(args.train_token_cap_per_trial),
         "--max-generated-tokens", str(args.generation_token_cap_per_trial),
+        "--min-gain", str(args.min_gain), "--max-regression", str(args.max_regression),
     ]
+    if verifier != "integer":
+        rsi_args += ["--verifier", verifier]
+    if backend == "megatron-patch":
+        rsi_args += ["--patch-root", str(args.patch_root.resolve())]
     if args.demo:
-        command += ["--demo"]
+        rsi_args += ["--demo"]
     else:
-        command += ["--data-dir", str(args.data_dir.resolve()), "--init-from", str(args.init_from.resolve())]
-    write_json(directory / "plan.json", {"protocol": protocol, "plan": plan, "argv": command})
-    with (directory / "runner.log").open("w", encoding="utf-8") as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
-                                timeout=args.timeout_per_trial, check=False)
-    if result.returncode:
-        raise RuntimeError(f"RSI exited with code {result.returncode}; see runner.log")
+        rsi_args += ["--data-dir", str(args.data_dir.resolve()), "--init-from", str(args.init_from.resolve())]
+
+    use_cache = (
+        prefix_cache_dir is not None
+        and _can_use_prefix_cache(args)
+        and (Path(prefix_cache_dir) / "prefix_manifest.json").is_file()
+    )
+    rsi_args_for_cache = list(rsi_args)
+    if use_cache:
+        rsi_args += ["--reuse-rollout", str(Path(prefix_cache_dir).resolve())]
+
+    command = [sys.executable, "-m", "src.rsi.run_round", *rsi_args]
+    write_json(directory / "plan.json", {
+        "protocol": protocol,
+        "plan": plan,
+        "argv": command,
+        "timeout_per_trial": args.timeout_per_trial,
+        "thresholds": {"min_gain": args.min_gain, "max_regression": args.max_regression},
+        "prefix_cache_used": use_cache,
+    })
+    returncode = run_managed_process(
+        command,
+        log_path=directory / "runner.log",
+        timeout=args.timeout_per_trial,
+        popen_factory=subprocess.Popen,
+    )
+    if returncode:
+        raise RuntimeError(f"RSI exited with code {returncode}; see runner.log")
     root = directory / "rsi"
     summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
     manifest = json.loads((root / "run.json").read_text(encoding="utf-8"))
     initial = json.loads((root / "initial_checkpoint.json").read_text(encoding="utf-8"))
     if not args.demo and (manifest["question_split_sha256"] != protocol["data"]
-                          or initial["sha256"] != protocol["init"]):
+                          or (backend == "torch" and initial["sha256"] != protocol["init"])):
         raise ValueError("inputs changed since the experiment was planned")
+    logical_cost = [summary["train_token_slots"], summary["generation_token_slots"]]
+    cached_cost = [
+        summary.get("cached_train_token_slots", 0),
+        summary.get("cached_generation_token_slots", 0),
+    ]
     proof = {
-        "cost": [summary["train_token_slots"], summary["generation_token_slots"]],
+        "cost": logical_cost,
+        "logical_cost": logical_cost,
+        "cached_cost": cached_cost,
+        "reused_prefix": bool(summary.get("reused_prefix", False)),
         "stop_reason": summary["stop_reason"],
         "initial": summary["initial_dev"],
-        "initial_model_sha256": initial["sha256"],
+        "initial_model_sha256": initial.get("sha256") or fingerprint(initial.get("file_sha256", {})),
         "data_sha256": manifest["question_split_sha256"],
         "summary_sha256": sha256(root / "summary.json"),
     }
     if not summary["rounds"]:
         return "infeasible", proof
-    decision = summary["rounds"][0]
-    round_dir = root / "round_001"
-    proof.update(actual_replay=decision["data"]["actual_replay_fraction"],
-                 decision_sha256=sha256(round_dir / "decision.json"),
-                 rollout_sha256=sha256(round_dir / "rollouts.jsonl"))
+    decision = summary["rounds"][-1]
+    round_dir = root / f"round_{decision['round']:03d}"
+    proof.update(
+        actual_replay=decision["data"]["actual_replay_fraction"],
+        decision_sha256=sha256(round_dir / "decision.json"),
+        rollout_sha256=sha256(round_dir / "rollouts.jsonl"),
+    )
+    if prefix_cache_dir is not None and _can_use_prefix_cache(args) and not use_cache:
+        _populate_prefix_cache(Path(prefix_cache_dir), root, rsi_args_for_cache, args, protocol)
     if decision["status"] != "evaluated":
         return "infeasible", proof
-    proof.update(metrics=decision["candidate"], family_gains=decision["family_gains"],
-                 dev_sha256=sha256(round_dir / "dev.jsonl"), promoted=decision["promoted"],
-                 supervised_tokens=decision["supervised_tokens"])
+    dev_path = round_dir / "dev.jsonl"
+    dev_scores = _read_jsonl(dev_path) if dev_path.is_file() else None
+    proof.update(
+        metrics=decision["candidate"],
+        family_gains=decision["family_gains"],
+        dev_sha256=sha256(dev_path),
+        dev_scores=dev_scores,
+        promoted=decision["promoted"],
+        supervised_tokens=decision["supervised_tokens"],
+    )
     if not all(math.isfinite(n) for n in [*proof["metrics"].values(), *proof["family_gains"].values()]):
         raise ValueError("nonfinite evaluation metrics")
     return "evaluated", proof
 
 
-def recall(memory, source_id, target):
-    if not source_id:
+def recall(memory, source_ids, target, min_gain=None, max_regression=None, require_positive_ci=False):
+    if not source_ids:
         return {}
+    if isinstance(source_ids, str):
+        ids = [source_ids]
+    else:
+        ids = list(dict.fromkeys(source_ids))
     scopes = memory.scopes() if memory.path.is_file() else []
-    source = next((s["protocol"] for s in scopes if s["id"] == source_id), None)
-    if source is None:
-        raise ValueError("unknown recall scope; see --list-scopes")
-    if source_id == fingerprint(target):
-        raise ValueError("source equals target; omit --recall-scope to resume")
-    if any(source.get(k) != target[k] for k in ("schema", "study", "baseline")):
-        raise ValueError("recall requires the same study, protocol schema and baseline ratio")
-    # Keep the reference to the original protocol so its inputs and thresholds remain inspectable.
-    changed = [k for k in target if k != "config" and source.get(k) != target[k]]
-    changed.extend("config." + k for k, v in target["config"].items() if source["config"].get(k) != v)
-    return {f["ratio"]: {"scope": source_id, "changed_fields": changed, **f}
-            for f in scope_findings(source, memory.records(source_id))}
+    target_id = fingerprint(target)
+    per_ratio = {}
+    for source_id in ids:
+        source = next((s["protocol"] for s in scopes if s["id"] == source_id), None)
+        if source is None:
+            raise ValueError("unknown recall scope; see --list-scopes")
+        if source_id == target_id:
+            raise ValueError("source equals target; omit --recall-scope to resume")
+        if source.get("schema") != target["schema"]:
+            raise ValueError(
+                f"recall requires matching protocol schema (source={source.get('schema')}, "
+                f"target={target['schema']}); use --inspect-scope to review older scopes"
+            )
+        if any(source.get(k) != target[k] for k in ("study", "baseline")):
+            raise ValueError("recall requires the same study, protocol schema and baseline ratio")
+        changed = [k for k in target if k != "config" and source.get(k) != target[k]]
+        changed.extend("config." + k for k, v in target["config"].items() if source.get("config", {}).get(k) != v)
+        proximity = 1.0 / (1.0 + len(changed))
+        for item in scope_findings(
+            source,
+            memory.records(source_id),
+            min_gain=min_gain,
+            max_regression=max_regression,
+            require_positive_ci=require_positive_ci,
+        ):
+            entry = {"scope": source_id, "changed_fields": changed, **item}
+            score = SOURCE_WEIGHT.get(item["finding"], 0.0) * proximity
+            per_ratio.setdefault(item["ratio"], []).append((score, proximity, entry))
+
+    merged = {}
+    for ratio, entries in per_ratio.items():
+        if len(entries) == 1:
+            merged[ratio] = entries[0][2]
+            continue
+        entries.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+        total_score = sum(item[0] for item in entries)
+        best_entry = dict(entries[0][2])
+        best_entry["recall_score"] = total_score
+        best_entry["all_sources"] = [item[2] for item in entries]
+        merged[ratio] = best_entry
+    return merged
 
 
 def run(args):
     root = args.workspace.resolve()
     memory = Memory(root / "memory.sqlite3")
+    reclaimed_trials = []
+    if args.reclaim_stale is not None and memory.path.is_file():
+        memory.initialize()
+        reclaimed_trials = memory.reclaim_stale(args.reclaim_stale)
+
     if args.list_scopes or args.inspect_scope:
         scopes = memory.scopes() if memory.path.is_file() else []
         if args.list_scopes:
-            return {"scopes": scopes, "this_invocation": []}
+            return {"scopes": scopes, "reclaimed_trials": reclaimed_trials, "this_invocation": []}
         for scope in scopes:
             if scope["id"] == args.inspect_scope:
                 records = memory.records(scope["id"])
-                return {**scope, "trials": records, "findings": scope_findings(scope["protocol"], records),
-                        "this_invocation": []}
+                findings = scope_findings(
+                    scope["protocol"],
+                    records,
+                    min_gain=getattr(args, "_min_gain_arg", None),
+                    max_regression=getattr(args, "_max_regression_arg", None),
+                    require_positive_ci=getattr(args, "require_positive_ci", False),
+                )
+                return {
+                    **scope,
+                    "trials": records,
+                    "findings": findings,
+                    "reclaimed_trials": reclaimed_trials,
+                    "this_invocation": [],
+                }
         raise ValueError("unknown experiment scope")
+
     protocol = protocol_for(args)
-    recalled = recall(memory, args.recall_scope, protocol)
+    scope_id = fingerprint(protocol)
+    recalled = recall(
+        memory,
+        args.recall_scope,
+        protocol,
+        min_gain=args.min_gain,
+        max_regression=args.max_regression,
+        require_positive_ci=getattr(args, "require_positive_ci", False),
+    )
     if args.max_trials:
         root.mkdir(parents=True, exist_ok=True)
         memory.initialize()
 
     def state():
-        records = memory.records(fingerprint(protocol)) if memory.path.is_file() else []
-        findings = comparisons(records, args.baseline, args.ratios, args.seeds,
-                               args.min_gain, args.max_regression)
-        return records, findings, next_trial(records, args.baseline, args.ratios, args.seeds, findings, recalled)
+        records = memory.records(scope_id) if memory.path.is_file() else []
+        findings = comparisons(
+            records,
+            args.baseline,
+            args.ratios,
+            args.seeds,
+            args.min_gain,
+            args.max_regression,
+            require_positive_ci=getattr(args, "require_positive_ci", False),
+        )
+        plan = next_trial(
+            records,
+            args.baseline,
+            args.ratios,
+            args.seeds,
+            findings,
+            recalled,
+            retry_failed=getattr(args, "retry_failed", False),
+        )
+        blocked = blocked_seeds(records, args.baseline, args.seeds)
+        return records, findings, plan, blocked
 
     completed = []
-    while len(completed) < args.max_trials:
-        _, _, plan = state()
-        if plan is None:
-            break
-        directory = root / "trials" / uuid.uuid4().hex
-        trial = memory.claim(protocol, plan["seed"], plan["ratio"], directory, plan=plan)
-        if trial is None:  # Another worker claimed this key; reload its state.
-            continue
-        try:
-            directory.mkdir(parents=True)
-            status, evidence = run_trial(args, protocol, plan, directory)
-        except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as error:
-            status, evidence = "failed", {"error": str(error)}
-        except KeyboardInterrupt:
-            memory.finish(trial, "failed", {"error": "interrupted"})
-            raise
-        memory.finish(trial, status, evidence)
-        completed.append({"id": trial, "status": status, "artifact": str(directory)})
-    records, findings, plan = state()
+    previous_sigterm = None
+
+    def _handle_sigterm(signum, frame):
+        raise _TerminatedBySigterm()
+
+    if args.max_trials and hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        while len(completed) < args.max_trials:
+            _, _, plan, _ = state()
+            if plan is None:
+                break
+            directory = root / "trials" / uuid.uuid4().hex
+            trial = memory.claim(
+                protocol,
+                plan["seed"],
+                plan["ratio"],
+                directory,
+                plan=plan,
+                retry_failed=getattr(args, "retry_failed", False),
+            )
+            if trial is None:  # Another worker claimed this key; reload its state.
+                continue
+            cache_dir = _prefix_cache_dir(root, scope_id, plan["seed"]) if _can_use_prefix_cache(args) else None
+            try:
+                directory.mkdir(parents=True)
+                target_fn = getattr(run_trial, "side_effect", None)
+                sig_target = target_fn if callable(target_fn) else run_trial
+                try:
+                    accepts_cache = "prefix_cache_dir" in inspect.signature(sig_target).parameters
+                except (TypeError, ValueError):
+                    accepts_cache = False
+                if accepts_cache:
+                    status, evidence = run_trial(args, protocol, plan, directory, prefix_cache_dir=cache_dir)
+                else:
+                    status, evidence = run_trial(args, protocol, plan, directory)
+            except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as error:
+                status, evidence = "failed", {"error": str(error)}
+            except KeyboardInterrupt:
+                memory.finish(trial, "failed", {"error": "interrupted"})
+                raise
+            except _TerminatedBySigterm:
+                memory.finish(trial, "failed", {"error": "terminated_by_sigterm"})
+                raise
+            memory.finish(trial, status, evidence)
+            completed.append({"id": trial, "status": status, "artifact": str(directory)})
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+    records, findings, plan, blocked = state()
+    recall_value = (
+        args.recall_scope[0]
+        if isinstance(args.recall_scope, list) and len(args.recall_scope) == 1
+        else args.recall_scope
+    )
     return {
-        "scope": fingerprint(protocol),
+        "scope": scope_id,
         "protocol": protocol,
-        "recall_scope": args.recall_scope,
+        "recall_scope": recall_value,
+        "reclaimed_trials": reclaimed_trials,
+        "blocked_seeds": blocked,
         "this_invocation": completed,
         "next_trial": plan,
         "findings": findings,
@@ -228,6 +527,9 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         report = run(args)
+    except _TerminatedBySigterm:
+        print("Research error: terminated by SIGTERM", file=sys.stderr)
+        return 128 + int(signal.SIGTERM)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         print(f"Research error: {error}", file=sys.stderr)
         return 1

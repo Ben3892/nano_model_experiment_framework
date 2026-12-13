@@ -1,29 +1,188 @@
 """Run a small pretraining or supervised fine-tuning experiment."""
 
 import argparse
+from contextlib import nullcontext
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
 import sys
+import time
 
 import torch
 from torch.nn import functional as F
 
+from .contracts import SCHEMA_VERSION, CheckpointRef, file_sha256
 from .experiment_data import EOS, IGNORE, VOCAB_SIZE, byte_tokens, load_rows, sft_example, validate_rows
 from .models.dense_model import DenseGPT, DenseGPTConfig
+from .models.moe_model import MoEGPTConfig
+from .models.registry import build_model, list_architectures, load_model_from_checkpoint
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def load_torch_checkpoint(path):
+def default_torch_config(
+    seq_len,
+    *,
+    num_layers=2,
+    hidden_size=128,
+    intermediate_size=256,
+    num_heads=4,
+):
+    return DenseGPTConfig(
+        vocab_size=VOCAB_SIZE,
+        max_seq_len=seq_len,
+        num_layers=num_layers,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_heads=num_heads,
+    )
+
+
+def torch_config_from_args(args):
+    arch = getattr(args, "arch", "dense")
+    if arch == "moe":
+        return MoEGPTConfig(
+            vocab_size=VOCAB_SIZE,
+            max_seq_len=args.seq_len,
+            num_layers=getattr(args, "num_layers", 2),
+            hidden_size=getattr(args, "hidden_size", 128),
+            intermediate_size=getattr(args, "intermediate_size", 256),
+            num_heads=getattr(args, "num_heads", 4),
+            num_experts=getattr(args, "num_experts", 4),
+            top_k_experts=getattr(args, "top_k_experts", 2),
+            aux_loss_coef=getattr(args, "aux_loss_coef", 0.01),
+        )
+    return default_torch_config(
+        args.seq_len,
+        num_layers=getattr(args, "num_layers", 2),
+        hidden_size=getattr(args, "hidden_size", 128),
+        intermediate_size=getattr(args, "intermediate_size", 256),
+        num_heads=getattr(args, "num_heads", 4),
+    )
+
+
+def load_torch_checkpoint_state(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["stage"] not in ("pretrain", "sft"):
+    if state.get("stage") not in ("pretrain", "sft"):
         raise ValueError("expected a Torch pretrain or SFT checkpoint")
-    model = DenseGPT(DenseGPTConfig(**state["model_config"]))
-    model.load_state_dict(state["model"])
-    return model
+    return state
+
+
+def load_torch_checkpoint(path):
+    state = load_torch_checkpoint_state(path)
+    return load_model_from_checkpoint(state)
+
+
+def _preflight_torch_checkpoint(args):
+    arch = getattr(args, "arch", "dense")
+    expected_config = torch_config_from_args(args)
+    if args.init_from:
+        if not args.init_from.is_file():
+            raise ValueError(f"missing Torch checkpoint: {args.init_from}")
+        state = load_torch_checkpoint_state(args.init_from)
+        ckpt_arch = state.get("arch", "dense")
+        if ckpt_arch != arch:
+            raise ValueError(
+                f"--init-from checkpoint arch {ckpt_arch!r} does not match --arch {arch!r}"
+            )
+        model = load_model_from_checkpoint(state)
+        if model.config != expected_config:
+            raise ValueError("--init-from needs a Torch checkpoint with matching model config and seq_len")
+    if args.resume_from:
+        if not args.resume_from.is_file():
+            raise ValueError(f"missing Torch resume checkpoint: {args.resume_from}")
+        state = load_torch_checkpoint_state(args.resume_from)
+        if state["stage"] != args.stage:
+            raise ValueError(
+                f"--resume-from checkpoint stage {state['stage']!r} does not match --stage {args.stage!r}"
+            )
+        ckpt_arch = state.get("arch", "dense")
+        if ckpt_arch != arch:
+            raise ValueError(
+                f"--resume-from checkpoint arch {ckpt_arch!r} does not match --arch {arch!r}"
+            )
+        model = load_model_from_checkpoint(state)
+        if model.config != expected_config:
+            raise ValueError("resume checkpoint model config does not match requested config and seq_len")
+
+
+def resolve_device(choice):
+    if choice == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if choice == "cpu":
+        return torch.device("cpu")
+    if choice == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("requested --device cuda, but CUDA is not available")
+        return torch.device("cuda")
+    if choice == "mps":
+        if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            raise ValueError("requested --device mps, but MPS is not available")
+        return torch.device("mps")
+    raise ValueError(f"unsupported device: {choice}")
+
+
+def _move_optimizer_state(optimizer, device):
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if isinstance(value, torch.Tensor):
+                state[key] = value.to(device)
+
+
+def _state_to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _state_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_state_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_state_to_cpu(v) for v in obj)
+    return obj
+
+
+def _autocast_context(device, amp):
+    if amp == "none":
+        return nullcontext()
+    dtype = torch.bfloat16 if amp == "bf16" else torch.float16
+    if device.type == "cpu" and amp == "fp16":
+        raise ValueError("CPU AMP only supports bf16; use --amp bf16 or --amp none")
+    if device.type == "mps" and amp == "bf16":
+        raise ValueError("MPS AMP does not support bf16; use --amp fp16 or --amp none")
+    return torch.amp.autocast(device_type=device.type, dtype=dtype)
+
+
+def build_lr_lambda(schedule, warmup_steps, total_steps):
+    def lr_lambda(step_index):
+        if warmup_steps > 0 and step_index < warmup_steps:
+            return float(step_index + 1) / float(warmup_steps)
+        if schedule == "constant":
+            return 1.0
+        decay_steps = max(1, total_steps - warmup_steps)
+        progress = min(1.0, max(0.0, (step_index - warmup_steps) / decay_steps))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return lr_lambda
+
+
+def compute_batch_loss(logits, labels, reduction="token"):
+    per_token = F.cross_entropy(logits.transpose(1, 2), labels, reduction="none")
+    valid_mask = labels.ne(IGNORE)
+    if reduction == "sample":
+        per_sample = per_token.sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1)
+        return per_sample.mean(), per_sample.sum().item(), int(labels.size(0))
+    if reduction == "token":
+        total = per_token.sum()
+        count = valid_mask.sum()
+        return total / count.clamp_min(1), total.item(), int(count.item())
+    raise ValueError(f"unsupported loss reduction: {reduction}")
 
 
 def torch_sampler(stage, rows, seq_len, batch_size, seed):
@@ -43,113 +202,336 @@ def torch_sampler(stage, rows, seq_len, batch_size, seed):
             starts = torch.randint(len(stream) - seq_len, (batch_size, 1), generator=generator)
             batch = stream[starts + offsets]
             return batch[:, :-1], batch[:, 1:]
+    sample.generator = generator
     return sample
 
 
-def run_torch(args, rows, record):
-    torch.set_num_threads(1)
-    torch.manual_seed(args.seed)
-    config = DenseGPTConfig(
-        vocab_size=VOCAB_SIZE,
-        max_seq_len=args.seq_len,
-        num_layers=2,
-        hidden_size=128,
-        intermediate_size=256,
-        num_heads=4,
-    )
-    if args.init_from:
-        model = load_torch_checkpoint(args.init_from)
-        if model.config != config:
-            raise ValueError("SFT needs a Torch checkpoint with matching model config and seq_len")
-    else:
-        model = DenseGPT(config)
-    # Loading builds a temporary model before restoring its weights. Keep the
-    # training RNG tied to the run seed for both initialization paths.
-    torch.manual_seed(args.seed)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    train = torch_sampler(args.stage, rows["train"], args.seq_len, args.batch_size, args.seed)
-    valid = torch_sampler(args.stage, rows["valid"], args.seq_len, args.batch_size, args.seed + 1)
-    validation = [valid() for _ in range(args.eval_batches)]
+def torch_eval_batches(stage, rows, seq_len, batch_size, eval_batches):
+    """Build deterministic without-replacement validation batches."""
+    if stage == "sft":
+        encoded = [sft_example(row, seq_len) for row in rows]
+        batches = []
+        for start in range(0, len(encoded), batch_size):
+            chunk = encoded[start : start + batch_size]
+            inputs, labels = zip(*chunk)
+            batches.append((torch.tensor(inputs), torch.tensor(labels)))
+        return batches[:eval_batches] if eval_batches > 0 else batches
 
-    def loss(batch):
-        inputs, labels = batch
-        per_token = F.cross_entropy(model(inputs).transpose(1, 2), labels, reduction="none")
-        return (per_token.sum(dim=1) / labels.ne(IGNORE).sum(dim=1)).mean()
+    stream = torch.tensor([token for row in rows for token in byte_tokens(row) + [EOS]])
+    offsets = torch.arange(seq_len + 1)
+    max_start = len(stream) - seq_len - 1
+    starts = list(range(0, max_start + 1, seq_len))
+    if eval_batches > 0:
+        starts = starts[: eval_batches * batch_size]
+    batches = []
+    for idx in range(0, len(starts), batch_size):
+        chunk_starts = torch.tensor(starts[idx : idx + batch_size], dtype=torch.long).unsqueeze(1)
+        batch = stream[chunk_starts + offsets]
+        batches.append((batch[:, :-1], batch[:, 1:]))
+    return batches
+
+
+def run_torch(args, rows, record):
+    started = time.monotonic()
+    device = resolve_device(args.device)
+    _autocast_context(device, args.amp)
+    torch.set_num_threads(args.num_threads)
+    torch.manual_seed(args.seed)
+    arch = getattr(args, "arch", "dense")
+    config = torch_config_from_args(args)
+
+    resume_state = None
+    start_step = 0
+    if args.resume_from:
+        resume_state = load_torch_checkpoint_state(args.resume_from)
+        if resume_state["stage"] != args.stage:
+            raise ValueError(
+                f"--resume-from checkpoint stage {resume_state['stage']!r} does not match --stage {args.stage!r}"
+            )
+        ckpt_arch = resume_state.get("arch", "dense")
+        if ckpt_arch != arch:
+            raise ValueError(
+                f"--resume-from checkpoint arch {ckpt_arch!r} does not match --arch {arch!r}"
+            )
+        model = load_model_from_checkpoint(resume_state)
+        if model.config != config:
+            raise ValueError("resume checkpoint model config does not match requested config and seq_len")
+        start_step = int(resume_state.get("step", 0))
+    elif args.init_from:
+        init_state = load_torch_checkpoint_state(args.init_from)
+        ckpt_arch = init_state.get("arch", "dense")
+        if ckpt_arch != arch:
+            raise ValueError(
+                f"--init-from checkpoint arch {ckpt_arch!r} does not match --arch {arch!r}"
+            )
+        model = load_model_from_checkpoint(init_state)
+        if model.config != config:
+            raise ValueError("--init-from needs a Torch checkpoint with matching model config and seq_len")
+    else:
+        model = build_model(arch, config)
+
+    model = model.to(device)
+    # Keep the training RNG tied to the run seed for fresh / warmstart runs.
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    end_step = start_step + args.steps
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=build_lr_lambda(args.lr_schedule, args.warmup_steps, end_step),
+    )
+    train = torch_sampler(args.stage, rows["train"], args.seq_len, args.batch_size, args.seed)
+    validation = torch_eval_batches(
+        args.stage, rows["valid"], args.seq_len, args.batch_size, args.eval_batches,
+    )
+
+    if resume_state is not None:
+        if "optimizer" in resume_state:
+            optimizer.load_state_dict(resume_state["optimizer"])
+            _move_optimizer_state(optimizer, device)
+        if "scheduler" in resume_state:
+            scheduler.load_state_dict(resume_state["scheduler"])
+        if "train_generator_state" in resume_state:
+            train.generator.set_state(resume_state["train_generator_state"])
+        if "rng_state" in resume_state:
+            torch.set_rng_state(resume_state["rng_state"])
+        if device.type == "cuda" and "cuda_rng_state" in resume_state:
+            torch.cuda.set_rng_state(resume_state["cuda_rng_state"], device)
+
+    use_scaler = args.amp == "fp16" and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
 
     @torch.no_grad()
     def evaluate(step):
         model.eval()
-        value = sum(loss(batch).item() for batch in validation) / len(validation)
+        total_loss = 0.0
+        total_denom = 0
+        for batch in validation:
+            inputs, labels = batch[0].to(device), batch[1].to(device)
+            with _autocast_context(device, args.amp):
+                _, batch_sum, batch_denom = compute_batch_loss(
+                    model(inputs), labels, args.loss_reduction,
+                )
+            total_loss += batch_sum
+            total_denom += batch_denom
+        value = total_loss / max(1, total_denom)
         record(step, "valid", value)
         model.train()
         return value
 
-    initial = evaluate(0)
+    initial = evaluate(start_step)
     supervised_tokens = 0
-    for step in range(1, args.steps + 1):
+    last_aux_loss_val = None
+    aux_coef = getattr(config, "aux_loss_coef", 0.0)
+    for step in range(start_step + 1, end_step + 1):
         optimizer.zero_grad(set_to_none=True)
-        batch = train()
-        supervised_tokens += batch[1].ne(IGNORE).sum().item()
-        train_loss = loss(batch)
-        if not torch.isfinite(train_loss):
-            raise RuntimeError(f"non-finite training loss at step {step}")
-        train_loss.backward()
+        step_loss_sum = 0.0
+        step_aux_sum = 0.0
+        saw_aux = False
+        for _ in range(args.grad_accum_steps):
+            batch = train()
+            inputs, labels = batch[0].to(device), batch[1].to(device)
+            supervised_tokens += labels.ne(IGNORE).sum().item()
+            with _autocast_context(device, args.amp):
+                logits = model(inputs)
+                micro_loss, _, _ = compute_batch_loss(logits, labels, args.loss_reduction)
+                total_micro_loss = micro_loss
+                aux_loss = getattr(model, "last_aux_loss", None)
+                if aux_loss is not None:
+                    if not torch.isfinite(aux_loss):
+                        raise RuntimeError(f"non-finite auxiliary loss at step {step}")
+                    step_aux_sum += aux_loss.item()
+                    saw_aux = True
+                    if aux_coef > 0.0:
+                        total_micro_loss = total_micro_loss + aux_coef * aux_loss
+            if not torch.isfinite(total_micro_loss):
+                raise RuntimeError(f"non-finite training loss at step {step}")
+            step_loss_sum += total_micro_loss.item()
+            scaled_loss = total_micro_loss / args.grad_accum_steps
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+        if scaler is not None:
+            scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-        optimizer.step()
-        record(step, "train", train_loss.item())
-    final = evaluate(args.steps)
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        scheduler.step()
+        if saw_aux:
+            last_aux_loss_val = step_aux_sum / args.grad_accum_steps
+        record(step, "train", step_loss_sum / args.grad_accum_steps)
+
+    rng_state = torch.get_rng_state()
+    train_gen_state = train.generator.get_state()
+    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+
+    final = evaluate(end_step)
     checkpoint = args.output / "checkpoint.pt"
-    torch.save(
-        {"stage": args.stage, "step": args.steps, "model_config": vars(config), "model": model.state_dict()},
-        checkpoint,
-    )
-    return {
+    payload = {
+        "arch": arch,
+        "stage": args.stage,
+        "step": end_step,
+        "model_config": asdict(config),
+        "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer": _state_to_cpu(optimizer.state_dict()),
+        "scheduler": scheduler.state_dict(),
+        "rng_state": rng_state,
+        "train_generator_state": train_gen_state,
+    }
+    if cuda_rng_state is not None:
+        payload["cuda_rng_state"] = cuda_rng_state
+    torch.save(payload, checkpoint)
+    elapsed = round(time.monotonic() - started, 4)
+    train_token_slots = args.steps * args.batch_size * args.grad_accum_steps * args.seq_len
+    ckpt_ref = CheckpointRef(
+        backend="torch",
+        format="pt",
+        path=str(checkpoint),
+        step=end_step,
+        sha256=file_sha256(checkpoint),
+        metadata={"arch": arch, "stage": args.stage, "parameters": model.num_parameters()},
+    ).to_dict()
+    metrics_dict = {
+        "initial_valid_loss": initial,
+        "valid_loss": final,
+    }
+    if last_aux_loss_val is not None:
+        metrics_dict["aux_loss"] = last_aux_loss_val
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "backend": "torch",
+        "arch": arch,
+        "stage": args.stage,
+        "status": "completed",
         "steps": args.steps,
+        "total_steps": end_step,
+        "resumed_from_step": start_step,
+        "device": str(device),
+        "loss_reduction": args.loss_reduction,
+        "amp": args.amp,
+        "grad_accum_steps": args.grad_accum_steps,
+        "lr_schedule": args.lr_schedule,
+        "warmup_steps": args.warmup_steps,
         "parameters": model.num_parameters(),
-        "train_token_slots": args.steps * args.batch_size * args.seq_len,
+        "train_token_slots": train_token_slots,
         "supervised_tokens": supervised_tokens,
         "initial_valid_loss": initial,
         "valid_loss": final,
+        "metrics": metrics_dict,
+        "tokens": {
+            "train_token_slots": train_token_slots,
+            "supervised_tokens": supervised_tokens,
+        },
         "checkpoint": str(checkpoint),
+        "checkpoint_ref": ckpt_ref,
+        "elapsed_seconds": elapsed,
     }
+    if last_aux_loss_val is not None:
+        result["aux_loss"] = last_aux_loss_val
+    return result
+
+
+def _eval_batches_arg(value):
+    if str(value).lower() == "all":
+        return 0
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected a non-negative integer or 'all'") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer or 'all'")
+    return parsed
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("pretrain", "sft"), default="pretrain")
     parser.add_argument("--backend", choices=("torch", "megatron-patch"), default="torch")
+    parser.add_argument("--arch", choices=list_architectures(), default="dense")
+    parser.add_argument("--num-experts", type=int, default=4)
+    parser.add_argument("--top-k-experts", type=int, default=2)
+    parser.add_argument("--aux-loss-coef", type=float, default=0.01)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=4, help="global batch size")
-    parser.add_argument("--eval-batches", type=int, default=2)
+    parser.add_argument(
+        "--eval-batches", type=_eval_batches_arg, default=2,
+        help="deterministic validation batches (0 or 'all' covers full validation split for Torch)",
+    )
     parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--loss-reduction", choices=("token", "sample"), default="token")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="cpu")
+    parser.add_argument("--num-threads", type=int, default=1)
+    parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default="none")
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--num-layers", type=int, default=2)
+    parser.add_argument("--hidden-size", type=int, default=128)
+    parser.add_argument("--intermediate-size", type=int, default=256)
+    parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--train-data", type=Path)
     parser.add_argument("--valid-data", type=Path)
     parser.add_argument("--init-from", type=Path, help="pretrain or SFT checkpoint from the same backend")
+    parser.add_argument("--resume-from", type=Path, help="Torch checkpoint to resume model/optimizer/RNG state")
     parser.add_argument("--patch-root", type=Path, help="Pai-Megatron-Patch checkout")
     parser.add_argument("--nproc-per-node", type=int, help="single-node Patch data-parallel processes")
     parser.add_argument("--init-iteration", type=int, help="expected Patch checkpoint tracker iteration")
     parser.add_argument("--prepare-only", action="store_true", help="prepare Patch inputs without a GPU")
+    parser.add_argument("--attention-backend", choices=("unfused", "fused", "flash"), default="unfused")
+    parser.add_argument("--enable-fusion", action="store_true", help="enable Megatron rope/softmax/grad-accum fusions")
+    parser.add_argument("--timeout", type=int, default=None, help="optional subprocess timeout in seconds for Patch backend")
     args = parser.parse_args(argv)
 
-    for key in ("steps", "seq_len", "batch_size", "eval_batches", "seed"):
+    for key in (
+        "steps", "seq_len", "batch_size", "seed", "num_threads", "grad_accum_steps",
+        "num_layers", "hidden_size", "intermediate_size", "num_heads",
+        "num_experts", "top_k_experts",
+    ):
         if getattr(args, key) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if args.top_k_experts > args.num_experts:
+        parser.error("--top-k-experts cannot exceed --num-experts")
+    if not math.isfinite(args.aux_loss_coef) or args.aux_loss_coef < 0:
+        parser.error("--aux-loss-coef must be finite and non-negative")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be non-negative")
+    if args.timeout is not None and args.timeout < 1:
+        parser.error("--timeout must be positive")
+    if args.hidden_size % args.num_heads != 0:
+        parser.error("--hidden-size must be divisible by --num-heads")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("--lr must be finite and positive")
     if bool(args.train_data) != bool(args.valid_data):
         parser.error("provide --train-data and --valid-data together")
-    if args.init_from and args.stage != "sft":
-        parser.error("--init-from is supported for SFT")
+    if args.init_from and args.resume_from:
+        parser.error("--init-from and --resume-from are mutually exclusive")
     if args.backend == "megatron-patch" and not args.patch_root:
         parser.error("--backend megatron-patch requires --patch-root")
     if args.backend == "torch" and (
-        args.patch_root or args.prepare_only or args.nproc_per_node is not None or args.init_iteration is not None
+        args.patch_root
+        or args.prepare_only
+        or args.nproc_per_node is not None
+        or args.init_iteration is not None
+        or args.attention_backend != "unfused"
+        or args.enable_fusion
     ):
         parser.error("Patch-specific options require --backend megatron-patch")
     if args.backend == "megatron-patch":
+        if args.arch != "dense":
+            parser.error("--arch moe is only supported for --backend torch")
+        if args.resume_from:
+            parser.error("--resume-from is only supported for --backend torch")
+        if args.eval_batches < 1:
+            parser.error("--eval-batches must be positive for --backend megatron-patch")
         if args.nproc_per_node is None:
             args.nproc_per_node = 1
         if args.nproc_per_node < 1 or args.batch_size % args.nproc_per_node:
@@ -165,14 +547,18 @@ def parse_args(argv=None):
     return args
 
 
-def main(argv=None):
+def main(argv=None, stdout=None, stderr=None):
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
     args = parse_args(argv)
     try:
         if args.backend == "megatron-patch":
             from .megatron_patch_backend import check_environment, run_patch
             check_environment(args)
-        elif args.init_from and not args.init_from.is_file():
-            raise ValueError(f"missing Torch checkpoint: {args.init_from}")
+        else:
+            device = resolve_device(args.device)
+            _autocast_context(device, args.amp)
+            _preflight_torch_checkpoint(args)
         rows = {
             split: load_rows(args.stage, split, path)
             for split, path in (("train", args.train_data), ("valid", args.valid_data))
@@ -196,15 +582,17 @@ def main(argv=None):
                 metrics.write(json.dumps(row) + "\n")
                 metrics.flush()
                 if args.backend == "torch":
-                    print(f"{split:5s} step {step:3d} loss {loss:.6f}", flush=True)
+                    print(f"{split:5s} step {step:3d} loss {loss:.6f}", file=out_stream, flush=True)
 
-            run = run_torch if args.backend == "torch" else run_patch
-            summary = run(args, rows, record)
+            if args.backend == "torch":
+                summary = run_torch(args, rows, record)
+            else:
+                summary = run_patch(args, rows, record, stdout=out_stream)
         write_json(args.output / "summary.json", summary)
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
-        print(f"Training error: {error}", file=sys.stderr)
+        print(f"Training error: {error}", file=err_stream)
         return 1
-    print(f"Run output: {args.output}")
+    print(f"Run output: {args.output}", file=out_stream)
     return 0
 
 
