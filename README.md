@@ -359,3 +359,36 @@ python -m src.rsi.run_round --arch hf --device cuda:0 --amp bf16 \
   --samples 4 --eval-samples 4 --max-new-tokens 8 \
   --output /tmp/qwen35-rsi
 ```
+
+### 真实任务数据集（GSM8K CoT）零泄漏切分、校验、批量采样与 AutoResearch
+
+- **零泄漏数据构建 (`src.datasets.gsm8k`)**：读取本地 `openai/gsm8k`（或通用数学 QA JSONL/Parquet），清洗 `<<calc>>` 与异常行分隔符并统一 CoT + `#### <answer>` 格式，自动按 HF tokenizer 过滤超长样本，从官方 `train` 严格互斥切分 `sft_train`、`sft_valid`、`rsi/rollout`、`rsi/replay`（含完整 CoT `response`）、`rsi/monitor`，从官方 `test` 严格互斥切分 `rsi/dev` 与 `rsi/blind`，输出带 SHA-256 指纹的 `manifest.json` 与可选 `verl/{train,test}.parquet`。
+- **防作弊数学校验器 (`--verifier gsm8k`)**：要求模型正常输出 EOS（未截断 `no_eos`）并在末行命中显式最终答案标记（`#### <ans>`、`Final: <ans>` / `Final Answer: <ans>` 或行末 `\boxed{<ans>}`），去除千分位逗号、货币/百分号修饰后做精确 `Decimal` 比对，拒绝从中间推理步骤抓取数字。
+- **批量 KV-Cache 采样加速 (`--rollout-batch-size`)**：`HFCausalLM.generate_batch` 支持按长度稳定排序左填充合批（并可在 `HFCausalLM.forward` 自动补齐左填充 `position_ids`），同时提供 `--no-rollout-left-pad` 严格同长零填充回退。
+- **AutoResearch SQLite WAL 记忆支持 HF (`src.research.run --arch hf`)**：支持 `--arch hf`、`--device`、`--amp`、`--grad-accum-steps`、`--rollout-batch-size`、`--verifier gsm8k`、`--status` 与 HF 前缀缓存复用（同 seed 下复用 `dev_initial.jsonl` 与 `round_001/rollouts.jsonl` 而不复制大体积权重）。
+
+```bash
+# 1) 构建零泄漏 GSM8K CoT 数据集（含 verl Parquet 与 SHA-256 manifest）
+python -m src.datasets.gsm8k \
+  --input-dir /root/datasets/gsm8k_raw \
+  --output-dir /root/datasets/gsm8k_qwen35 \
+  --tokenizer /root/models/Qwen3.5-0.8B-Base \
+  --seq-len 384 --max-new-tokens 192 \
+  --sft-train-size 600 --sft-valid-size 96 \
+  --rollout-size 96 --replay-size 128 --monitor-size 48 \
+  --dev-size 80 --blind-size 80 --export-verl-parquet
+
+# 2) 在真实 GSM8K 上运行批量采样 RSI 与 AutoResearch SQLite 记忆对照
+python -m src.rsi.run_round --arch hf --device cuda:0 --amp bf16 --verifier gsm8k \
+  --data-dir /root/datasets/gsm8k_qwen35/rsi --init-from /tmp/qwen35-opd/checkpoint \
+  --rounds 2 --steps 25 --seq-len 384 --batch-size 8 --grad-accum-steps 2 --lr 2e-5 \
+  --samples 4 --eval-samples 4 --temperature 0.6 --top-k 40 --max-new-tokens 192 \
+  --rollout-batch-size 64 --replay-fraction 0.25 --output /tmp/qwen35-gsm8k-rsi
+
+python -m src.research.run --arch hf --device cuda:0 --amp bf16 --verifier gsm8k \
+  --data-dir /root/datasets/gsm8k_qwen35/rsi --init-from /tmp/qwen35-opd/checkpoint \
+  --workspace /tmp/qwen35-gsm8k-research --baseline 0.2 --ratios 0.4 --seeds 42 \
+  --steps 20 --seq-len 384 --batch-size 8 --grad-accum-steps 2 --lr 2e-5 \
+  --samples 4 --eval-samples 4 --temperature 0.6 --top-k 40 --max-new-tokens 192 \
+  --rollout-batch-size 64 --max-trials 2
+```

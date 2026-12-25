@@ -26,7 +26,7 @@ import math
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 import unicodedata
 
 import torch
@@ -403,6 +403,13 @@ class HFCausalLM(nn.Module):
 
         self.eos_token_id = int(self.config.eos_token_id)
         self.pad_token_id = int(self.config.pad_token_id)
+        try:
+            fwd_params = inspect.signature(self.model.forward).parameters
+            self._accepts_position_ids = "position_ids" in fwd_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in fwd_params.values()
+            )
+        except (TypeError, ValueError):
+            self._accepts_position_ids = False
 
     @classmethod
     def from_model_and_tokenizer(
@@ -655,6 +662,13 @@ class HFCausalLM(nn.Module):
             "attention_mask": attention_mask,
             "use_cache": use_cache,
         }
+        if (
+            self._accepts_position_ids
+            and past_key_values is None
+            and attention_mask is not None
+            and bool((attention_mask[:, 0] == 0).any().item())
+        ):
+            call_kwargs["position_ids"] = (attention_mask.long().cumsum(-1) - 1).clamp_min(0)
         if past_key_values is not None:
             call_kwargs["past_key_values"] = past_key_values
 
@@ -756,6 +770,96 @@ class HFCausalLM(nn.Module):
                 gen_kwargs["max_token_id"] = max_token_id
 
         return self.model.generate(**gen_kwargs)
+
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        prefixes: Sequence[Sequence[int]],
+        max_new_tokens: int,
+        *,
+        temperature: float = 1.0,
+        top_k: Optional[int] = None,
+        max_token_id: Optional[int] = None,
+        eos_token_id: Optional[int] = None,
+        batch_size: Optional[int] = None,
+        allow_left_pad: bool = True,
+        use_cache: bool = True,
+        seed_fn: Optional[Callable[[list[int]], None]] = None,
+    ) -> list[list[int]]:
+        """Batch-generate token suffixes for variable-length prompts with KV Cache.
+
+        - When `allow_left_pad=True` (default), prompts are stably sorted by length
+          and grouped into chunks of `batch_size`, keeping identical-length prompts
+          (such as `k` samples of the same question) adjacent with zero padding and
+          minimizing left-padding across neighboring prompts.
+        - When `allow_left_pad=False`, prompts are grouped strictly by exact length
+          (100% zero padding) and chunked to `batch_size`.
+        """
+        if not prefixes:
+            return []
+        if batch_size is not None and (
+            isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1
+        ):
+            raise ValueError(f"batch_size must be a positive integer or None, got {batch_size!r}")
+        if any(len(prefix) == 0 for prefix in prefixes):
+            raise ValueError("every prefix in generate_batch must be non-empty")
+
+        effective_bs = len(prefixes) if batch_size is None else int(batch_size)
+        device = torch.device("cpu")
+        for param in self.model.parameters():
+            device = param.device
+            break
+        else:
+            for buf in self.model.buffers():
+                device = buf.device
+                break
+
+        chunks: list[list[int]] = []
+        if allow_left_pad:
+            ordered_indices = sorted(range(len(prefixes)), key=lambda i: (len(prefixes[i]), i))
+            for start in range(0, len(ordered_indices), effective_bs):
+                chunks.append(ordered_indices[start : start + effective_bs])
+        else:
+            by_len: dict[int, list[int]] = {}
+            for idx, prefix in enumerate(prefixes):
+                by_len.setdefault(len(prefix), []).append(idx)
+            for _, group in sorted(by_len.items()):
+                for start in range(0, len(group), effective_bs):
+                    chunks.append(group[start : start + effective_bs])
+
+        results: list[Optional[list[int]]] = [None] * len(prefixes)
+        pad_id = int(self.pad_token_id)
+
+        for chunk in chunks:
+            if seed_fn is not None:
+                seed_fn(chunk)
+            chunk_prefixes = [list(prefixes[i]) for i in chunk]
+            max_len = max(len(p) for p in chunk_prefixes)
+            min_len = min(len(p) for p in chunk_prefixes)
+            if min_len == max_len:
+                input_ids = torch.tensor(chunk_prefixes, dtype=torch.long, device=device)
+                attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+            else:
+                padded_inputs = [[pad_id] * (max_len - len(p)) + p for p in chunk_prefixes]
+                padded_masks = [[0] * (max_len - len(p)) + [1] * len(p) for p in chunk_prefixes]
+                input_ids = torch.tensor(padded_inputs, dtype=torch.long, device=device)
+                attention_mask = torch.tensor(padded_masks, dtype=torch.long, device=device)
+
+            output = self.generate(
+                input_ids,
+                max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                max_token_id=max_token_id,
+                eos_token_id=eos_token_id,
+                attention_mask=attention_mask,
+                use_cache=use_cache,
+            )
+            generated = output[:, max_len:].tolist()
+            for local_idx, orig_idx in enumerate(chunk):
+                results[orig_idx] = [int(tok) for tok in generated[local_idx]]
+
+        return [seq if seq is not None else [] for seq in results]
 
     def num_parameters(self, exclude_position_embeddings: bool = False) -> int:
         del exclude_position_embeddings

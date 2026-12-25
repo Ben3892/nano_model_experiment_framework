@@ -287,10 +287,12 @@ def _sample_responses_for_rows(
     top_k: Optional[int],
     generator: torch.Generator,
     amp: str = "none",
+    rollout_batch_size: Optional[int] = None,
+    allow_left_pad: bool = True,
 ) -> list[tuple[list[int], list[int]]]:
     """Generate response token sequences (ending at EOS or max_new_tokens) per row.
 
-    Supports both HuggingFace `HFCausalLM` (via KV-cached `model.generate`) and
+    Supports both HuggingFace `HFCausalLM` (via batched KV-cached `generate_batch`) and
     byte-token `DenseGPT`/`MoEGPT` models on CPU or CUDA.
     """
     was_training = model.training
@@ -301,51 +303,50 @@ def _sample_responses_for_rows(
         if is_hf_model(model):
             prefixes = [model.encode_prompt(row["prompt"]) for row in rows]
             eos_id = int(model.eos_token_id)
-            results: list[Optional[tuple[list[int], list[int]]]] = [None] * len(rows)
-
-            groups: dict[int, list[int]] = {}
-            for idx, prefix in enumerate(prefixes):
-                groups.setdefault(len(prefix), []).append(idx)
+            for prefix in prefixes:
+                if seq_len + 1 - len(prefix) < 1:
+                    raise ValueError(
+                        f"prompt length {len(prefix)} leaves no room for response within seq_len={seq_len}"
+                    )
 
             rng_devices = (
                 [gen_device.index if gen_device.index is not None else 0]
                 if gen_device.type == "cuda"
                 else []
             )
-            for prefix_len, indices in groups.items():
-                allowed_new = min(max_new_tokens, seq_len + 1 - prefix_len)
-                if allowed_new < 1:
-                    raise ValueError(
-                        f"prompt length {prefix_len} leaves no room for response within seq_len={seq_len}"
-                    )
-                prompt_tensor = torch.tensor(
-                    [prefixes[i] for i in indices], dtype=torch.long, device=gen_device
-                )
-                attn_mask = torch.ones_like(prompt_tensor, dtype=torch.long)
+            min_prefix = min(len(p) for p in prefixes)
+            batch_allowed_new = min(max_new_tokens, seq_len + 1 - min_prefix)
+
+            def _seed_chunk(_chunk_indices: list[int]) -> None:
                 step_seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
-                with torch.random.fork_rng(devices=rng_devices):
-                    torch.manual_seed(step_seed)
-                    if gen_device.type == "cuda":
-                        torch.cuda.manual_seed_all(step_seed)
-                    with _autocast_context(gen_device, effective_amp):
-                        output = model.generate(
-                            prompt_tensor,
-                            allowed_new,
-                            temperature=temperature,
-                            top_k=top_k,
-                            eos_token_id=eos_id,
-                            attention_mask=attn_mask,
-                            use_cache=True,
-                        )
-                suffixes = output[:, prefix_len:].tolist()
-                for local_idx, row_idx in enumerate(indices):
-                    seq = suffixes[local_idx]
-                    if eos_id in seq:
-                        seq = seq[: seq.index(eos_id) + 1]
-                    if not seq:
-                        seq = [eos_id]
-                    results[row_idx] = (prefixes[row_idx], [int(tok) for tok in seq])
-            return [item for item in results if item is not None]
+                torch.manual_seed(step_seed)
+                if gen_device.type == "cuda":
+                    torch.cuda.manual_seed_all(step_seed)
+
+            with torch.random.fork_rng(devices=rng_devices):
+                with _autocast_context(gen_device, effective_amp):
+                    suffixes = model.generate_batch(
+                        prefixes,
+                        batch_allowed_new,
+                        temperature=temperature,
+                        top_k=top_k,
+                        eos_token_id=eos_id,
+                        batch_size=rollout_batch_size,
+                        allow_left_pad=allow_left_pad,
+                        use_cache=True,
+                        seed_fn=_seed_chunk,
+                    )
+
+            results: list[tuple[list[int], list[int]]] = []
+            for prefix, raw_seq in zip(prefixes, suffixes, strict=True):
+                row_limit = min(max_new_tokens, seq_len + 1 - len(prefix))
+                seq = raw_seq[:row_limit]
+                if eos_id in seq:
+                    seq = seq[: seq.index(eos_id) + 1]
+                if not seq:
+                    seq = [eos_id]
+                results.append((prefix, [int(tok) for tok in seq]))
+            return results
 
         # Byte-token DenseGPT / MoEGPT rollout path.
         prefixes = [sft_prompt_tokens(row["prompt"]) for row in rows]
@@ -650,6 +651,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--rollout-top-k", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--rollout-seed", type=int, default=None)
+    parser.add_argument(
+        "--rollout-batch-size",
+        type=int,
+        default=None,
+        help="optional batch size for HF rollout generation (defaults to full micro-batch)",
+    )
+    parser.add_argument(
+        "--no-rollout-left-pad",
+        action="store_true",
+        default=False,
+        help="group HF rollout prompts strictly by exact token length instead of length-sorted left-padding",
+    )
 
     # Distillation loss contract.
     parser.add_argument(
@@ -688,6 +701,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         args.rollout_seed = args.seed
     elif args.rollout_seed < 1:
         parser.error("--rollout-seed must be positive")
+    if args.rollout_batch_size is not None and args.rollout_batch_size < 1:
+        parser.error("--rollout-batch-size must be positive")
     if bool(args.train_data) != bool(args.valid_data):
         parser.error("provide --train-data and --valid-data together")
     if not math.isfinite(args.lr) or args.lr <= 0:
@@ -849,6 +864,7 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         key=lambda d: d.index or 0,
     )
     for cdev in cuda_devices:
+        torch.cuda.set_device(cdev)
         torch.cuda.reset_peak_memory_stats(cdev)
 
     # Load and strictly freeze teacher on teacher_device.
@@ -1055,6 +1071,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                 batch_rows = [train_rows[i] for i in batch_indices]
 
                 # 1) Collect trajectories on the respective generating model's device (with KV Cache).
+                rollout_bs = getattr(args, "rollout_batch_size", None)
+                rollout_left_pad = not getattr(args, "no_rollout_left_pad", False)
                 if trajectory_cfg.mode == "student_on_policy":
                     trajectories = _sample_responses_for_rows(
                         student,
@@ -1065,6 +1083,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                         top_k=trajectory_cfg.top_k,
                         generator=rollout_gen,
                         amp=student_amp,
+                        rollout_batch_size=rollout_bs,
+                        allow_left_pad=rollout_left_pad,
                     )
                     n_student_traj = len(batch_rows)
                     n_teacher_traj = 0
@@ -1078,6 +1098,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                         top_k=trajectory_cfg.top_k,
                         generator=rollout_gen,
                         amp=teacher_amp,
+                        rollout_batch_size=rollout_bs,
+                        allow_left_pad=rollout_left_pad,
                     )
                     n_student_traj = 0
                     n_teacher_traj = len(batch_rows)
@@ -1097,6 +1119,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                                 top_k=trajectory_cfg.top_k,
                                 generator=rollout_gen,
                                 amp=student_amp,
+                                rollout_batch_size=rollout_bs,
+                                allow_left_pad=rollout_left_pad,
                             )
                         )
                     if n_teacher_traj > 0:
@@ -1110,6 +1134,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                                 top_k=trajectory_cfg.top_k,
                                 generator=rollout_gen,
                                 amp=teacher_amp,
+                                rollout_batch_size=rollout_bs,
+                                allow_left_pad=rollout_left_pad,
                             )
                         )
 

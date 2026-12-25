@@ -13,13 +13,15 @@ import sys
 import threading
 import uuid
 
+from ..models.hf_model import hf_checkpoint_manifest, is_hf_checkpoint_dir
+from ..models.registry import list_architectures
 from ..rsi.evaluate import VERIFIERS
 from ..rsi.run_round import (
     parse_args as parse_rsi_args,
     prefix_fingerprint,
     write_prefix_cache,
 )
-from ..train import torch_config_from_args
+from ..train import torch_config_from_args, validate_device_spec
 from ..utils import file_sha256, run_managed_process
 from .memory import (
     DEFAULT_MAX_REGRESSION,
@@ -38,6 +40,7 @@ PROTOCOL_SCHEMA = 2
 STUDY_SOURCE_FILES = (
     "experiment_data.py",
     "models/dense_model.py",
+    "models/hf_model.py",
     "rsi/data.py",
     "rsi/evaluate.py",
     "rsi/run_round.py",
@@ -85,10 +88,26 @@ def parse_args(argv=None):
     )
     parser.add_argument("--init-from", type=Path)
     parser.add_argument("--backend", choices=("torch", "megatron-patch"), default="torch")
+    parser.add_argument("--arch", choices=list_architectures(), default="dense")
+    parser.add_argument("--hf-model", type=str, default=None, help="base HF CausalLM dir for --demo --arch hf")
+    parser.add_argument("--hf-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
+    parser.add_argument("--hf-use-kernels", action="store_true", default=False)
+    parser.add_argument("--device", type=validate_device_spec, default="cpu", help="target device: auto, cpu, cuda, cuda:N, or mps")
+    parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default="none")
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--min-positive-prompts", type=int, default=None)
+    parser.add_argument("--min-fresh-supervised-tokens", type=int, default=None)
+    parser.add_argument("--rollout-batch-size", type=int, default=None)
+    parser.add_argument("--no-rollout-left-pad", action="store_true", default=False)
     parser.add_argument("--patch-root", type=Path, default=None)
     parser.add_argument("--verifier", choices=tuple(sorted(VERIFIERS)), default="integer")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--status", action="store_true", help="show current scope status without running trials")
     parser.add_argument("--baseline", type=float, default=0.2)
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.1, 0.35, 0.5])
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
@@ -124,6 +143,8 @@ def parse_args(argv=None):
         if args.init_from or args.max_trials or args.recall_scope:
             parser.error("memory inspection does not take trial or recall options")
         return args
+    if args.status:
+        args.max_trials = 0
     if not args.demo and not args.data_dir:
         parser.error("provide --demo or --data-dir, or inspect existing memory")
     if bool(args.data_dir) != bool(args.init_from):
@@ -131,8 +152,17 @@ def parse_args(argv=None):
     if args.backend == "megatron-patch":
         if args.demo or not args.patch_root:
             parser.error("--backend megatron-patch requires --data-dir, --init-from and --patch-root")
+        if args.arch != "dense":
+            parser.error(f"--arch {args.arch} is only supported for --backend torch")
     elif args.patch_root:
         parser.error("--patch-root requires --backend megatron-patch")
+    if args.arch == "hf":
+        if args.demo and not args.hf_model:
+            parser.error("--demo with --arch hf requires --hf-model")
+        if args.hf_model and Path(args.hf_model).expanduser().exists():
+            args.hf_model = str(Path(args.hf_model).expanduser().resolve())
+    elif args.hf_model or args.hf_dtype != "auto" or args.hf_use_kernels:
+        parser.error("--hf-model, --hf-dtype, and --hf-use-kernels require --arch hf")
     if not all(0.1 <= x <= 0.5 for x in [args.baseline, *args.ratios]):
         parser.error("replay ratios must be between 0.1 and 0.5")
     args.ratios = sorted(set(args.ratios) - {args.baseline})
@@ -142,20 +172,45 @@ def parse_args(argv=None):
     if args.max_trials < 0 or any(getattr(args, key) < 1 for key in (
         "rounds", "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
         "train_token_cap_per_trial", "generation_token_cap_per_trial", "timeout_per_trial",
+        "grad_accum_steps",
     )):
         parser.error("budgets and dimensions must be positive; max-trials may be zero")
+    for key in (
+        "batch_size", "top_k", "min_positive_prompts",
+        "min_fresh_supervised_tokens", "rollout_batch_size",
+    ):
+        val = getattr(args, key)
+        if val is not None and val < 1:
+            parser.error(f"--{key.replace('_', '-')} must be positive")
+    for key in ("lr", "temperature"):
+        val = getattr(args, key)
+        if val is not None and (not math.isfinite(val) or val <= 0):
+            parser.error(f"--{key.replace('_', '-')} must be finite and positive")
     return args
+
+
+def _init_fingerprint(args):
+    if not args.init_from:
+        return None
+    if getattr(args, "arch", "dense") == "hf" or is_hf_checkpoint_dir(args.init_from):
+        return hf_checkpoint_manifest(args.init_from)["sha256"]
+    if args.init_from.is_file():
+        return sha256(args.init_from)
+    return str(args.init_from.resolve())
 
 
 def protocol_for(args):
     src = Path(__file__).resolve().parents[1]
     backend = getattr(args, "backend", "torch")
+    arch = getattr(args, "arch", "dense")
     rounds = getattr(args, "rounds", 1)
     verifier = getattr(args, "verifier", "integer")
-    if backend == "torch" and rounds == 1 and verifier == "integer":
+    if backend == "torch" and arch == "dense" and rounds == 1 and verifier == "integer":
         study = "rsi_torch_replay_fraction_one_round_dev_only"
-    else:
+    elif arch == "dense":
         study = f"rsi_{backend}_replay_fraction_{rounds}r_{verifier}_dev_only"
+    else:
+        study = f"rsi_{backend}_{arch}_replay_fraction_{rounds}r_{verifier}_dev_only"
     config = {
         key: getattr(args, key) for key in (
             "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
@@ -168,6 +223,30 @@ def protocol_for(args):
         config["verifier"] = verifier
     if backend != "torch":
         config["backend"] = backend
+    if arch != "dense":
+        config["arch"] = arch
+    if arch == "hf":
+        if args.demo and getattr(args, "hf_model", None):
+            config["hf_model"] = hf_checkpoint_manifest(args.hf_model)["sha256"] if is_hf_checkpoint_dir(args.hf_model) else args.hf_model
+        if getattr(args, "hf_dtype", "auto") != "auto":
+            config["hf_dtype"] = args.hf_dtype
+        if getattr(args, "hf_use_kernels", False):
+            config["hf_use_kernels"] = True
+    if getattr(args, "device", "cpu") != "cpu":
+        config["device"] = args.device
+    if getattr(args, "amp", "none") != "none":
+        config["amp"] = args.amp
+    if getattr(args, "grad_accum_steps", 1) != 1:
+        config["grad_accum_steps"] = args.grad_accum_steps
+    for opt_key in (
+        "batch_size", "lr", "temperature", "top_k",
+        "min_positive_prompts", "min_fresh_supervised_tokens", "rollout_batch_size",
+    ):
+        opt_val = getattr(args, opt_key, None)
+        if opt_val is not None:
+            config[opt_key] = opt_val
+    if getattr(args, "no_rollout_left_pad", False):
+        config["rollout_left_pad"] = False
     return {
         "schema": PROTOCOL_SCHEMA,
         "study": study,
@@ -176,9 +255,7 @@ def protocol_for(args):
         "demo": args.demo,
         "data": {split: sha256(args.data_dir / f"{split}.jsonl") for split in SPLITS}
         if args.data_dir else None,
-        "init": sha256(args.init_from) if (args.init_from and args.init_from.is_file()) else (
-            str(args.init_from.resolve()) if args.init_from else None
-        ),
+        "init": _init_fingerprint(args),
         "baseline": args.baseline,
         "config": config,
     }
@@ -189,6 +266,9 @@ def _prefix_cache_dir(workspace, scope, seed):
 
 
 def _can_use_prefix_cache(args):
+    arch = getattr(args, "arch", "dense")
+    if arch == "hf" and getattr(args, "demo", False):
+        return False
     return (
         getattr(args, "backend", "torch") == "torch"
         and getattr(args, "rounds", 1) == 1
@@ -208,14 +288,19 @@ def _populate_prefix_cache(cache_dir, rsi_root, rsi_argv, args, protocol):
     run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))
     init_meta = json.loads(init_meta_path.read_text(encoding="utf-8"))
     ckpt_path = Path(init_meta["path"])
-    if not ckpt_path.is_file():
+    arch = getattr(args, "arch", "dense")
+    if arch == "hf":
+        if not is_hf_checkpoint_dir(ckpt_path):
+            return
+    elif not ckpt_path.is_file():
         return
     parsed = parse_rsi_args(rsi_argv)
     init_sha = None if args.demo else protocol.get("init")
+    expected_cfg = None if arch == "hf" else torch_config_from_args(parsed)
     fp = prefix_fingerprint(
         parsed,
         run_manifest["question_split_sha256"],
-        torch_config_from_args(parsed),
+        expected_cfg,
         init_sha256=init_sha,
     )
     bootstrap_tokens = 0
@@ -230,11 +315,13 @@ def _populate_prefix_cache(cache_dir, rsi_root, rsi_argv, args, protocol):
         rsi_root / "dev_initial.samples.jsonl",
         rollouts_path,
         bootstrap_supervised_tokens=bootstrap_tokens,
+        hf_init_sha256=init_sha if arch == "hf" else None,
     )
 
 
 def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
     backend = getattr(args, "backend", "torch")
+    arch = getattr(args, "arch", "dense")
     rounds = getattr(args, "rounds", 1)
     verifier = getattr(args, "verifier", "integer")
     rsi_args = [
@@ -247,6 +334,35 @@ def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
         "--max-generated-tokens", str(args.generation_token_cap_per_trial),
         "--min-gain", str(args.min_gain), "--max-regression", str(args.max_regression),
     ]
+    if arch != "dense":
+        rsi_args += ["--arch", arch]
+    if arch == "hf":
+        if args.demo and getattr(args, "hf_model", None):
+            rsi_args += ["--hf-model", str(args.hf_model)]
+        if getattr(args, "hf_dtype", "auto") != "auto":
+            rsi_args += ["--hf-dtype", str(args.hf_dtype)]
+        if getattr(args, "hf_use_kernels", False):
+            rsi_args += ["--hf-use-kernels"]
+    if getattr(args, "device", "cpu") != "cpu":
+        rsi_args += ["--device", str(args.device)]
+    if getattr(args, "amp", "none") != "none":
+        rsi_args += ["--amp", str(args.amp)]
+    if getattr(args, "grad_accum_steps", 1) != 1:
+        rsi_args += ["--grad-accum-steps", str(args.grad_accum_steps)]
+    for opt_attr, flag in (
+        ("batch_size", "--batch-size"),
+        ("lr", "--lr"),
+        ("temperature", "--temperature"),
+        ("top_k", "--top-k"),
+        ("min_positive_prompts", "--min-positive-prompts"),
+        ("min_fresh_supervised_tokens", "--min-fresh-supervised-tokens"),
+        ("rollout_batch_size", "--rollout-batch-size"),
+    ):
+        opt_val = getattr(args, opt_attr, None)
+        if opt_val is not None:
+            rsi_args += [flag, str(opt_val)]
+    if getattr(args, "no_rollout_left_pad", False):
+        rsi_args += ["--no-rollout-left-pad"]
     if verifier != "integer":
         rsi_args += ["--verifier", verifier]
     if backend == "megatron-patch":

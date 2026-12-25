@@ -31,7 +31,7 @@ def load_splits(directory, seq_len, max_new_tokens, verifier="integer", hf_adapt
             text = raw.decode("utf-8")
         except UnicodeDecodeError as error:
             raise ValueError(f"{path}: invalid UTF-8") from error
-        for number, line in enumerate(text.splitlines(), 1):
+        for number, line in enumerate(text.split("\n"), 1):
             if not line.strip():
                 continue
             location = f"{path}:{number}"
@@ -50,7 +50,12 @@ def load_splits(directory, seq_len, max_new_tokens, verifier="integer", hf_adapt
                 raise ValueError(
                     f"{location}: expected id, family, prompt and valid answer for verifier {active_verifier.name!r}"
                 )
-            question = {key: question[key] for key in ("id", "family", "prompt", "answer")}
+            normalized_question = {key: question[key] for key in ("id", "family", "prompt", "answer")}
+            if "response" in question and question["response"] is not None:
+                if not isinstance(question["response"], str) or not question["response"].strip():
+                    raise ValueError(f"{location}: optional response must be a non-empty string")
+                normalized_question["response"] = question["response"]
+            question = normalized_question
             prompt_key = " ".join(unicodedata.normalize("NFKC", question["prompt"]).casefold().split())
             if question["id"] in seen_ids or prompt_key in seen_prompts:
                 raise ValueError(f"{location}: duplicate question ID or normalized prompt")
@@ -84,6 +89,9 @@ def load_splits(directory, seq_len, max_new_tokens, verifier="integer", hf_adapt
 
 
 def as_sft(question):
+    response = question.get("response")
+    if isinstance(response, str) and response.strip():
+        return {"prompt": question["prompt"], "response": response}
     return {"prompt": question["prompt"], "response": str(question["answer"])}
 
 

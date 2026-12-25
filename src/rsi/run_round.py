@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+import unicodedata
 
 import torch
 
@@ -80,6 +81,18 @@ def parse_args(argv=None):
     parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-new-tokens", type=int, default=4)
+    parser.add_argument(
+        "--rollout-batch-size",
+        type=int,
+        default=None,
+        help="batch size for parallel HF KV-cache rollout and evaluation sampling",
+    )
+    parser.add_argument(
+        "--no-rollout-left-pad",
+        action="store_true",
+        default=False,
+        help="group HF rollout prompts strictly by exact prompt length (zero left-padding)",
+    )
     parser.add_argument("--min-positive-prompts", type=int, default=4)
     parser.add_argument("--min-fresh-supervised-tokens", type=int, default=8)
     parser.add_argument("--max-fresh-supervised-tokens", type=int, default=100_000)
@@ -106,12 +119,15 @@ def parse_args(argv=None):
     if args.arch == "hf":
         if args.demo and not args.hf_model:
             parser.error("--demo with --arch hf requires --hf-model")
-        if args.reuse_rollout:
-            parser.error("--reuse-rollout is not supported for --arch hf")
+        if args.demo and args.reuse_rollout:
+            parser.error("--reuse-rollout is not supported for --demo --arch hf")
         if args.hf_model and Path(args.hf_model).expanduser().exists():
             args.hf_model = str(Path(args.hf_model).expanduser().resolve())
     elif args.hf_model or args.hf_dtype != "auto" or args.hf_use_kernels:
         parser.error("--hf-model, --hf-dtype, and --hf-use-kernels require --arch hf")
+    if args.rollout_batch_size is not None and args.rollout_batch_size < 1:
+        parser.error("--rollout-batch-size must be positive")
+    args.rollout_left_pad = not args.no_rollout_left_pad
     for key in (
         "dsh_timeout", "rounds", "patience", "steps", "demo_bootstrap_steps", "seq_len",
         "num_layers", "hidden_size", "intermediate_size", "num_heads", "batch_size",
@@ -136,7 +152,8 @@ def parse_args(argv=None):
     return args
 
 
-def prefix_fingerprint(args, hashes, expected_config, init_sha256=None):
+def prefix_fingerprint(args, hashes, expected_config=None, init_sha256=None):
+    arch = getattr(args, "arch", "dense")
     payload = {
         "seed": args.seed,
         "demo": args.demo,
@@ -152,8 +169,18 @@ def prefix_fingerprint(args, hashes, expected_config, init_sha256=None):
         "temperature": args.temperature,
         "top_k": args.top_k,
         "verifier": getattr(args, "verifier", "integer"),
-        "model_config": vars(expected_config),
+        "model_config": vars(expected_config) if expected_config is not None else {"arch": arch},
     }
+    if arch == "hf":
+        payload.update({
+            "arch": "hf",
+            "device": str(getattr(args, "device", "cpu")),
+            "amp": str(getattr(args, "amp", "none")),
+            "hf_dtype": str(getattr(args, "hf_dtype", "auto")),
+            "hf_use_kernels": bool(getattr(args, "hf_use_kernels", False)),
+            "rollout_batch_size": getattr(args, "rollout_batch_size", None),
+            "rollout_left_pad": bool(getattr(args, "rollout_left_pad", True)),
+        })
     encoded = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -166,15 +193,20 @@ def write_prefix_cache(
     dev_samples_path,
     rollouts_path,
     bootstrap_supervised_tokens=0,
+    hf_init_sha256=None,
 ):
     cache_dir = Path(cache_dir).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     files = {}
+    is_hf_cache = hf_init_sha256 is not None or (
+        checkpoint_path is not None and is_hf_checkpoint_dir(checkpoint_path)
+    )
     mapping = [
-        ("initial_checkpoint.pt", Path(checkpoint_path)),
         ("dev_initial.jsonl", Path(dev_initial_path)),
         ("rollouts.jsonl", Path(rollouts_path)),
     ]
+    if not is_hf_cache:
+        mapping.insert(0, ("initial_checkpoint.pt", Path(checkpoint_path)))
     if dev_samples_path is not None and Path(dev_samples_path).is_file():
         mapping.append(("dev_initial.samples.jsonl", Path(dev_samples_path)))
     for name, src_path in mapping:
@@ -188,13 +220,20 @@ def write_prefix_cache(
         "files": files,
         "bootstrap_supervised_tokens": bootstrap_supervised_tokens,
     }
+    if is_hf_cache:
+        manifest["format"] = "hf"
+        manifest["hf_init_sha256"] = (
+            hf_init_sha256
+            if hf_init_sha256 is not None
+            else hf_checkpoint_manifest(checkpoint_path)["sha256"]
+        )
     tmp_manifest = cache_dir / ".prefix_manifest.json.tmp"
     write_json(tmp_manifest, manifest)
     tmp_manifest.replace(cache_dir / "prefix_manifest.json")
     return manifest
 
 
-def _validate_prefix_cache(cache_dir, expected_fingerprint):
+def _validate_prefix_cache(cache_dir, expected_fingerprint, *, expected_hf_init_sha256=None):
     cache_dir = Path(cache_dir).resolve()
     manifest_path = cache_dir / "prefix_manifest.json"
     if not manifest_path.is_file():
@@ -208,7 +247,13 @@ def _validate_prefix_cache(cache_dir, expected_fingerprint):
     files = manifest.get("files")
     if not isinstance(files, dict):
         raise ValueError("reuse-rollout manifest missing file hashes")
-    for required in ("initial_checkpoint.pt", "dev_initial.jsonl", "rollouts.jsonl"):
+    if expected_hf_init_sha256 is not None:
+        if manifest.get("format") != "hf" or manifest.get("hf_init_sha256") != expected_hf_init_sha256:
+            raise ValueError("reuse-rollout cache HF checkpoint hash mismatch")
+        required_files = ("dev_initial.jsonl", "rollouts.jsonl")
+    else:
+        required_files = ("initial_checkpoint.pt", "dev_initial.jsonl", "rollouts.jsonl")
+    for required in required_files:
         expected_hash = files.get(required)
         target = cache_dir / required
         if not isinstance(expected_hash, str) or not target.is_file() or file_sha256(target) != expected_hash:
@@ -221,7 +266,7 @@ def _validate_prefix_cache(cache_dir, expected_fingerprint):
 
 
 def _read_jsonl(path):
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 def _invoke_train_main(command, log_stream):
@@ -384,6 +429,7 @@ def run(args):
 
     model_cache = {}
     hf_codec = None
+    hf_tokenizer = None
     origin = None
     init_sha256 = None
     expected_config = None
@@ -393,6 +439,8 @@ def run(args):
             init_source = Path(args.hf_model).expanduser().resolve() if args.demo else args.init_from.resolve()
             if not is_hf_checkpoint_dir(init_source):
                 raise ValueError(f"missing or incomplete HF checkpoint directory: {init_source}")
+            if not args.demo:
+                init_sha256 = hf_checkpoint_manifest(init_source)["sha256"]
             hf_codec = _load_torch_cached(init_source, model_cache=model_cache, args=args)
             if args.seq_len > hf_codec.config.max_seq_len:
                 raise ValueError(
@@ -410,6 +458,9 @@ def run(args):
             splits, hashes = load_splits(
                 args.data_dir, args.seq_len, args.max_new_tokens, verifier=verifier, hf_adapter=hf_codec
             )
+        if hf_codec is not None:
+            hf_tokenizer = hf_codec.tokenizer
+            hf_codec = None
         if len(splits["monitor"]) < args.batch_size or (args.demo and len(splits["replay"]) < args.batch_size):
             raise ValueError("monitor and demo replay must provide at least one full training batch")
 
@@ -441,7 +492,11 @@ def run(args):
         reused_manifest = None
         if getattr(args, "reuse_rollout", None) is not None:
             expected_fp = prefix_fingerprint(args, hashes, expected_config, init_sha256=init_sha256)
-            reused_cache, reused_manifest = _validate_prefix_cache(args.reuse_rollout, expected_fp)
+            reused_cache, reused_manifest = _validate_prefix_cache(
+                args.reuse_rollout,
+                expected_fp,
+                expected_hf_init_sha256=init_sha256 if arch == "hf" else None,
+            )
 
         root.mkdir(parents=True, exist_ok=False)
         if args.demo:
@@ -460,8 +515,11 @@ def run(args):
     cached_train_tokens = 0
     cached_generated_tokens = 0
     if reused_cache is not None:
-        origin = root / "initial_checkpoint.pt"
-        shutil.copyfile(reused_cache / "initial_checkpoint.pt", origin)
+        if arch == "hf":
+            origin = args.init_from.resolve()
+        else:
+            origin = root / "initial_checkpoint.pt"
+            shutil.copyfile(reused_cache / "initial_checkpoint.pt", origin)
         supervised_used = reused_manifest.get("bootstrap_supervised_tokens", 0)
         cached_train_tokens = train_used
     elif args.demo:
@@ -523,8 +581,8 @@ def run(args):
     outcomes = []
     reason = "round_limit"
     token_counter = (
-        (lambda text: len(hf_codec.encode_response(text, add_eos=True)))
-        if hf_codec is not None
+        (lambda text, tok=hf_tokenizer: len(tok.encode(unicodedata.normalize("NFC", text), add_special_tokens=False)) + 1)
+        if hf_tokenizer is not None
         else None
     )
 
