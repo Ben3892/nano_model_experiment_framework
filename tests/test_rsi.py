@@ -430,3 +430,84 @@ class RsiTest(unittest.TestCase):
             self.assertTrue(Path(summary["best_checkpoint"]).is_file())
             self.assertGreater(summary["supervised_tokens"], 0)
             self.assertLessEqual(summary["generation_token_slots"], 200_000)
+
+    def test_select_sft_max_correct_per_prompt_and_exact_dedup(self):
+        questions = [
+            {"id": "easy", "prompt": "easy 1+1=?"},
+            {"id": "boundary", "prompt": "hard 7+8=?"},
+        ]
+        # Easy question: 6/6 correct (3 exact/whitespace duplicates + 3 distinct texts).
+        # Boundary question: 1/6 correct.
+        rollouts = [
+            {"id": "easy", "response": "step a\nFinal: 2", "result": "correct"},
+            {"id": "easy", "response": " step a\nFinal: 2 ", "result": "correct"},
+            {"id": "easy", "response": "step a\nFinal: 2", "result": "correct"},
+            {"id": "easy", "response": "step b\nFinal: 2", "result": "correct"},
+            {"id": "easy", "response": "step c\nFinal: 2", "result": "correct"},
+            {"id": "easy", "response": "step d\nFinal: 2", "result": "correct"},
+            {"id": "boundary", "response": "7+8=15\nFinal: 15", "result": "correct"},
+            *[{"id": "boundary", "response": "wrong", "result": "wrong"} for _ in range(5)],
+        ]
+        replay = [{"prompt": "r1", "answer": 9}]
+
+        # Cap = 1 prevents easy 6/6 prompt from dominating 1/6 boundary prompt.
+        rows_cap1, stats_cap1 = select_sft(
+            questions, rollouts, replay, 0.2, 42, 10_000, max_correct_per_prompt=1,
+        )
+        fresh_prompts_cap1 = [r["prompt"] for r in rows_cap1 if r["prompt"] != "r1"]
+        self.assertEqual(fresh_prompts_cap1.count("easy 1+1=?"), 1)
+        self.assertEqual(fresh_prompts_cap1.count("hard 7+8=?"), 1)
+        self.assertEqual(stats_cap1["fresh_examples"], 2)
+        self.assertEqual(stats_cap1["positive_prompts"], 2)
+        self.assertEqual(stats_cap1["partially_correct_prompts"], 1)
+        self.assertEqual(stats_cap1["always_correct_prompts"], 1)
+        self.assertEqual(stats_cap1["total_correct_rollouts"], 7)
+        self.assertEqual(stats_cap1["duplicate_correct_dropped"], 2)
+        self.assertEqual(stats_cap1["capped_correct_dropped"], 3)
+        self.assertEqual(stats_cap1["max_correct_per_prompt"], 1)
+
+        # Cap = 3 keeps 3 unique responses for easy + 1 for boundary (dropping 2 dups + 1 cap overflow).
+        rows_cap3, stats_cap3 = select_sft(
+            questions, rollouts, replay, 0.2, 42, 10_000, max_correct_per_prompt=3,
+        )
+        fresh_prompts_cap3 = [r["prompt"] for r in rows_cap3 if r["prompt"] != "r1"]
+        self.assertEqual(fresh_prompts_cap3.count("easy 1+1=?"), 3)
+        self.assertEqual(fresh_prompts_cap3.count("hard 7+8=?"), 1)
+        self.assertEqual(stats_cap3["duplicate_correct_dropped"], 2)
+        self.assertEqual(stats_cap3["capped_correct_dropped"], 1)
+
+        for invalid in (0, -1, True):
+            with self.assertRaises(ValueError):
+                select_sft(questions, rollouts, replay, 0.2, 42, 10_000, max_correct_per_prompt=invalid)
+
+    def test_lr_schedule_warmup_max_correct_and_eval_temperature_passthrough(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory).resolve()
+            out = root / "rsi_cosine"
+            rc = main([
+                "--demo", "--rounds", "1", "--steps", "4", "--skip-blind",
+                "--lr-schedule", "cosine", "--warmup-steps", "2",
+                "--max-correct-per-prompt", "1",
+                "--temperature", "1.0", "--eval-temperature", "0.0",
+                "--output", str(out),
+            ])
+            self.assertEqual(rc, 0)
+            train_summary = json.loads((out / "round_001/training/summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(train_summary["lr_schedule"], "cosine")
+            self.assertEqual(train_summary["warmup_steps"], 2)
+            decision = json.loads((out / "round_001/decision.json").read_text(encoding="utf-8"))
+            self.assertEqual(decision["lr_schedule"], "cosine")
+            self.assertEqual(decision["warmup_steps"], 2)
+            self.assertEqual(decision["temperature"], 1.0)
+            self.assertEqual(decision["eval_temperature"], 0.0)
+            self.assertEqual(decision["data"]["max_correct_per_prompt"], 1)
+            self.assertLessEqual(decision["data"]["fresh_examples"], decision["data"]["positive_prompts"])
+
+            # Verify prefix_fingerprint distinguishes eval_temperature and demo lr_schedule.
+            hashes = {"rollout": "a"}
+            a1 = parse_args(["--demo", "--eval-temperature", "0.0", "--output", str(root / "o1")])
+            a2 = parse_args(["--demo", "--eval-temperature", "0.5", "--output", str(root / "o2")])
+            a3 = parse_args(["--demo", "--lr-schedule", "cosine", "--output", str(root / "o3")])
+            a4 = parse_args(["--demo", "--output", str(root / "o4")])
+            self.assertNotEqual(prefix_fingerprint(a1, hashes), prefix_fingerprint(a2, hashes))
+            self.assertNotEqual(prefix_fingerprint(a3, hashes), prefix_fingerprint(a4, hashes))

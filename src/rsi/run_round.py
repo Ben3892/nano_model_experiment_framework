@@ -76,10 +76,18 @@ def parse_args(argv=None):
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--samples", type=int, default=8, help="rollouts per train question")
     parser.add_argument("--eval-samples", type=int, default=8, help="samples per evaluation question")
     parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--eval-temperature",
+        type=float,
+        default=None,
+        help="decoding temperature for dev/blind evaluation (0=greedy; defaults to --temperature)",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=4)
     parser.add_argument(
         "--rollout-batch-size",
@@ -94,6 +102,12 @@ def parse_args(argv=None):
         help="group HF rollout prompts strictly by exact prompt length (zero left-padding)",
     )
     parser.add_argument("--min-positive-prompts", type=int, default=4)
+    parser.add_argument(
+        "--max-correct-per-prompt",
+        type=int,
+        default=2,
+        help="maximum unique verified rollout responses retained per prompt per round",
+    )
     parser.add_argument("--min-fresh-supervised-tokens", type=int, default=8)
     parser.add_argument("--max-fresh-supervised-tokens", type=int, default=100_000)
     parser.add_argument("--replay-fraction", type=float, default=0.2)
@@ -133,15 +147,20 @@ def parse_args(argv=None):
         "num_layers", "hidden_size", "intermediate_size", "num_heads", "batch_size",
         "grad_accum_steps",
         "samples", "eval_samples", "top_k", "max_new_tokens", "min_positive_prompts",
+        "max_correct_per_prompt",
         "min_fresh_supervised_tokens", "max_fresh_supervised_tokens", "max_generated_tokens",
         "max_train_tokens", "seed",
     ):
         if getattr(args, key) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be non-negative")
     if args.hidden_size % args.num_heads != 0:
         parser.error("--hidden-size must be divisible by --num-heads")
     if not 0 < args.lr < float("inf") or not 0 < args.temperature < float("inf"):
         parser.error("--lr and --temperature must be finite and positive")
+    if args.eval_temperature is not None and not (0 <= args.eval_temperature < float("inf")):
+        parser.error("--eval-temperature must be finite and non-negative")
     if not MIN_REPLAY <= args.replay_fraction <= MAX_REPLAY:
         parser.error(f"--replay-fraction must be in [{MIN_REPLAY}, {MAX_REPLAY}]")
     if not 0 <= args.min_gain <= 1 or not 0 <= args.max_regression <= 1:
@@ -171,6 +190,14 @@ def prefix_fingerprint(args, hashes, expected_config=None, init_sha256=None):
         "verifier": getattr(args, "verifier", "integer"),
         "model_config": vars(expected_config) if expected_config is not None else {"arch": arch},
     }
+    eval_temp = getattr(args, "eval_temperature", None)
+    if eval_temp is not None:
+        payload["eval_temperature"] = eval_temp
+    lr_schedule = getattr(args, "lr_schedule", "constant")
+    warmup_steps = getattr(args, "warmup_steps", 0)
+    if args.demo and (lr_schedule != "constant" or warmup_steps != 0):
+        payload["lr_schedule"] = lr_schedule
+        payload["warmup_steps"] = warmup_steps
     if arch == "hf":
         payload.update({
             "arch": "hf",
@@ -285,11 +312,15 @@ def fit(args, directory, rows, monitor, steps, seed, parent=None, lr=None):
     write_jsonl(valid_file, map(as_sft, monitor))
     output = directory / "training"
     effective_lr = args.lr if lr is None else lr
+    lr_schedule = getattr(args, "lr_schedule", "constant")
+    warmup_steps = getattr(args, "warmup_steps", 0)
     arch = getattr(args, "arch", "dense")
     command = [
         "--stage", "sft", "--output", str(output), "--steps", str(steps),
         "--seq-len", str(args.seq_len), "--batch-size", str(args.batch_size), "--seed", str(seed),
-        "--lr", str(effective_lr), "--train-data", str(train_file), "--valid-data", str(valid_file),
+        "--lr", str(effective_lr),
+        "--lr-schedule", str(lr_schedule), "--warmup-steps", str(warmup_steps),
+        "--train-data", str(train_file), "--valid-data", str(valid_file),
         "--arch", str(arch),
         "--device", str(getattr(args, "device", "cpu")),
         "--amp", str(getattr(args, "amp", "none")),
@@ -558,6 +589,12 @@ def run(args):
 
     # All candidates use the same per-question random seeds on dev.
     eval_seed = args.seed + 10_000
+    eval_temp = getattr(args, "eval_temperature", None)
+    eval_args = (
+        args
+        if eval_temp is None
+        else SimpleNamespace(**{**vars(args), "temperature": eval_temp})
+    )
     if reused_cache is not None:
         shutil.copyfile(reused_cache / "dev_initial.jsonl", root / "dev_initial.jsonl")
         best_scores = _read_jsonl(root / "dev_initial.jsonl")
@@ -570,7 +607,7 @@ def run(args):
         cached_generated_tokens += dev_cost
     else:
         best_scores, initial_result_counts = _score_with_counts(
-            origin, splits["dev"], args, eval_seed, root / "dev_initial.jsonl", model_cache=model_cache,
+            origin, splits["dev"], eval_args, eval_seed, root / "dev_initial.jsonl", model_cache=model_cache,
         )
     initial = metrics(best_scores)
     best = origin
@@ -613,13 +650,18 @@ def run(args):
             splits["rollout"], rollouts, splits["replay"], replay, args.seed + number,
             args.max_fresh_supervised_tokens,
             token_counter=token_counter,
+            max_correct_per_prompt=getattr(args, "max_correct_per_prompt", 2),
         )
         outcome = {
             "round": number, "parent": str(checkpoint_path(best)),
             "generator": str(checkpoint_path(generator)),
             "rollout_seed": args.seed + number, "data": data_report,
             "rollout_result_counts": count_results(rollouts),
-            "lr": current_lr, "temperature": current_temp,
+            "lr": current_lr,
+            "lr_schedule": getattr(args, "lr_schedule", "constant"),
+            "warmup_steps": getattr(args, "warmup_steps", 0),
+            "temperature": current_temp,
+            "eval_temperature": eval_temp if eval_temp is not None else args.temperature,
         }
         if isinstance(best, PatchCheckpoint):
             outcome.update(parent_iteration=best.iteration, generator_iteration=generator.iteration)
@@ -646,7 +688,7 @@ def run(args):
             supervised_used + supervised if supervised_used is not None and supervised is not None else None
         )
         candidate_scores, dev_result_counts = _score_with_counts(
-            candidate, splits["dev"], args, eval_seed, directory / "dev.jsonl", model_cache=model_cache,
+            candidate, splits["dev"], eval_args, eval_seed, directory / "dev.jsonl", model_cache=model_cache,
         )
         generated_used += dev_cost
         result = promotion(best_scores, candidate_scores, args.min_gain, args.max_regression, eval_seed)
@@ -701,13 +743,13 @@ def run(args):
     blind = {}
     if not args.skip_blind:
         blind_initial, _ = _score_with_counts(
-            origin, splits["blind"], args, eval_seed + 1, root / "blind_initial.jsonl", model_cache=model_cache,
+            origin, splits["blind"], eval_args, eval_seed + 1, root / "blind_initial.jsonl", model_cache=model_cache,
         )
         generated_used += blind_cost
         blind_best = blind_initial
         if best != origin:
             blind_best, _ = _score_with_counts(
-                best, splits["blind"], args, eval_seed + 1, root / "blind_best.jsonl", model_cache=model_cache,
+                best, splits["blind"], eval_args, eval_seed + 1, root / "blind_best.jsonl", model_cache=model_cache,
             )
             generated_used += blind_cost
         blind = {"blind_initial": metrics(blind_initial), "blind_best": metrics(blind_best)}

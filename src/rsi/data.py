@@ -104,17 +104,28 @@ def select_sft(
     max_fresh_tokens,
     max_replay_cycles=MAX_REPLAY_CYCLES,
     token_counter=None,
+    max_correct_per_prompt=2,
+    deduplicate=True,
 ):
-    """Retain up to two unique correct responses per question."""
+    """Retain up to ``max_correct_per_prompt`` unique verified responses per question.
+
+    Prioritizes partially solved boundary prompts over always-correct prompts so
+    easy questions cannot monopolize SFT gradient steps.
+    """
     if max_replay_cycles < 1:
         raise ValueError("max_replay_cycles must be positive")
+    if isinstance(max_correct_per_prompt, bool) or not isinstance(max_correct_per_prompt, int) or max_correct_per_prompt < 1:
+        raise ValueError("max_correct_per_prompt must be positive")
     count_tokens = (
         (lambda text: len(text.encode("utf-8")) + 1)
         if token_counter is None
         else token_counter
     )
     correct = {question["id"]: [] for question in questions}
+    seen_responses = {question["id"]: set() for question in questions}
     attempts, successes = Counter(), Counter()
+    duplicate_correct_dropped = 0
+    capped_correct_dropped = 0
     for row in rollouts:
         qid = row["id"]
         if qid not in correct:
@@ -125,8 +136,14 @@ def select_sft(
         successes[qid] += 1
         candidates = correct[qid]
         response = unicodedata.normalize("NFC", row["response"].strip())
-        if response not in candidates and len(candidates) < 2:
-            candidates.append(response)
+        if deduplicate and response in seen_responses[qid]:
+            duplicate_correct_dropped += 1
+            continue
+        if len(candidates) >= max_correct_per_prompt:
+            capped_correct_dropped += 1
+            continue
+        candidates.append(response)
+        seen_responses[qid].add(response)
 
     # Give each partially solved question one slot before adding variants.
     # Keep split order when it all fits to make sampling reproducible.
@@ -136,7 +153,7 @@ def select_sft(
         and successes[item[1]["id"]] == attempts[item[1]["id"]],
     )
     selected, fresh_tokens = [], 0
-    for variant in range(2):
+    for variant in range(max_correct_per_prompt):
         for index, question in ordered:
             responses = correct[question["id"]]
             if len(responses) <= variant:
@@ -175,12 +192,20 @@ def select_sft(
         replay_capped = True
     stats = {
         "positive_prompts": len({index for index, _, _ in selected}),
+        "partially_correct_prompts": sum(
+            0 < successes[row["id"]] < attempts[row["id"]] for row in questions
+        ),
         "zero_correct_prompts": sum(successes[row["id"]] == 0 for row in questions),
         "always_correct_prompts": sum(
             attempts[row["id"]] > 0 and successes[row["id"]] == attempts[row["id"]]
             for row in questions
         ),
         "total_prompts": len(questions),
+        "total_correct_rollouts": sum(successes.values()),
+        "max_correct_per_prompt": max_correct_per_prompt,
+        "deduplicate": bool(deduplicate),
+        "duplicate_correct_dropped": duplicate_correct_dropped,
+        "capped_correct_dropped": capped_correct_dropped,
         "fresh_examples": len(fresh),
         "fresh_supervised_tokens": fresh_tokens,
         "replay_examples": len(replay_rows),

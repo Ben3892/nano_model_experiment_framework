@@ -510,6 +510,62 @@ class BatchedSamplingAndHFResearchTest(unittest.TestCase):
             self.assertEqual(rc_rsi, 0)
             self.assertTrue((rsi_out / "summary.json").is_file())
 
+            # 6) Joint (ratio x temperature) HF AutoResearch with cosine LR, max_correct_per_prompt=1,
+            #    fixed eval_temperature, and per-(seed, temperature) HF prefix cache isolation.
+            joint_ws = root / "research_joint_hf"
+            joint_argv = [
+                "--data-dir", str(rsi_dir),
+                "--init-from", str(init_hf),
+                "--arch", "hf",
+                "--verifier", "gsm8k",
+                "--device", "cpu",
+                "--amp", "none",
+                "--workspace", str(joint_ws),
+                "--baseline", "0.2",
+                "--ratios", "0.2", "0.4",
+                "--temperatures", "0.2", "0.9",
+                "--eval-temperature", "0.0",
+                "--lr-schedule", "cosine",
+                "--warmup-steps", "1",
+                "--max-correct-per-prompt", "1",
+                "--seeds", "42",
+                "--steps", "2",
+                "--batch-size", "2",
+                "--seq-len", "128",
+                "--samples", "2",
+                "--eval-samples", "2",
+                "--top-k", "4",
+                "--max-new-tokens", "24",
+                "--rollout-batch-size", "4",
+                "--min-positive-prompts", "1",
+                "--min-fresh-supervised-tokens", "1",
+                "--train-token-cap-per-trial", "100000",
+                "--generation-token-cap-per-trial", "100000",
+                "--timeout-per-trial", "120",
+                "--max-trials", "4",
+            ]
+            with contextlib.redirect_stdout(io.StringIO()) as joint_buf:
+                rc_joint = research_main(joint_argv)
+            self.assertEqual(rc_joint, 0)
+            joint_report = json.loads(joint_buf.getvalue())
+            self.assertEqual(len(joint_report["trials"]), 4)
+            by_arm = {(t["ratio"], t["temperature"]): t for t in joint_report["trials"]}
+            self.assertEqual(set(by_arm), {(0.2, 0.2), (0.4, 0.2), (0.2, 0.9), (0.4, 0.9)})
+            self.assertFalse(by_arm[(0.2, 0.2)]["evidence"]["reused_prefix"])
+            self.assertTrue(by_arm[(0.4, 0.2)]["evidence"]["reused_prefix"])
+            self.assertFalse(by_arm[(0.2, 0.9)]["evidence"]["reused_prefix"])
+            self.assertTrue(by_arm[(0.4, 0.9)]["evidence"]["reused_prefix"])
+            self.assertEqual(
+                by_arm[(0.2, 0.2)]["evidence"]["rollout_sha256"],
+                by_arm[(0.4, 0.2)]["evidence"]["rollout_sha256"],
+            )
+            self.assertEqual(
+                by_arm[(0.2, 0.9)]["evidence"]["rollout_sha256"],
+                by_arm[(0.4, 0.9)]["evidence"]["rollout_sha256"],
+            )
+            self.assertEqual(len(joint_report["leaderboard"]), 4)
+            self.assertIsNotNone(joint_report["best_arm"])
+
 
 if __name__ == "__main__":
     unittest.main()

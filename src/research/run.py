@@ -29,6 +29,7 @@ from .memory import (
     SOURCE_WEIGHT,
     Memory,
     blocked_seeds,
+    build_leaderboard,
     comparisons,
     fingerprint,
     next_trial,
@@ -97,9 +98,31 @@ def parse_args(argv=None):
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr-schedule", choices=("constant", "cosine"), default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument(
+        "--temperatures",
+        type=float,
+        nargs="+",
+        default=None,
+        help="jointly search multiple rollout sampling temperatures with --ratios",
+    )
+    parser.add_argument(
+        "--baseline-temperature",
+        type=float,
+        default=None,
+        help="baseline rollout sampling temperature when using --temperatures (defaults to first value)",
+    )
+    parser.add_argument(
+        "--eval-temperature",
+        type=float,
+        default=None,
+        help="fixed decoding temperature for dev evaluation across arms (0=greedy)",
+    )
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--min-positive-prompts", type=int, default=None)
+    parser.add_argument("--max-correct-per-prompt", type=int, default=None)
     parser.add_argument("--min-fresh-supervised-tokens", type=int, default=None)
     parser.add_argument("--rollout-batch-size", type=int, default=None)
     parser.add_argument("--no-rollout-left-pad", action="store_true", default=False)
@@ -165,10 +188,32 @@ def parse_args(argv=None):
         parser.error("--hf-model, --hf-dtype, and --hf-use-kernels require --arch hf")
     if not all(0.1 <= x <= 0.5 for x in [args.baseline, *args.ratios]):
         parser.error("replay ratios must be between 0.1 and 0.5")
+    if args.temperature is not None and args.temperatures is not None:
+        parser.error("use either --temperature (single) or --temperatures (multi-temperature grid), not both")
+    if args.baseline_temperature is not None and args.temperatures is None:
+        parser.error("--baseline-temperature requires --temperatures")
+    if args.temperatures is not None:
+        if any(not math.isfinite(t) or t <= 0 for t in args.temperatures):
+            parser.error("--temperatures values must be finite and positive")
+        if args.baseline_temperature is not None and (
+            not math.isfinite(args.baseline_temperature) or args.baseline_temperature <= 0
+        ):
+            parser.error("--baseline-temperature must be finite and positive")
+        base_temp = args.baseline_temperature if args.baseline_temperature is not None else args.temperatures[0]
+        unique_temps = [base_temp] + sorted(set(args.temperatures) - {base_temp})
+        if len(unique_temps) == 1:
+            args.temperature = unique_temps[0]
+            args.temperatures = None
+            args.baseline_temperature = None
+        else:
+            args.temperatures = unique_temps
+            args.baseline_temperature = base_temp
+            if args.eval_temperature is None:
+                args.eval_temperature = base_temp
     args.ratios = sorted(set(args.ratios) - {args.baseline})
     args.seeds = list(dict.fromkeys(args.seeds))
-    if not args.ratios or min(args.seeds) < 1 or max(args.seeds) >= 2**32 - 10002:
-        parser.error("provide at least one non-baseline ratio and valid positive seeds")
+    if (args.temperatures is None and not args.ratios) or min(args.seeds) < 1 or max(args.seeds) >= 2**32 - 10002:
+        parser.error("provide at least one non-baseline arm and valid positive seeds")
     if args.max_trials < 0 or any(getattr(args, key) < 1 for key in (
         "rounds", "steps", "seq_len", "samples", "eval_samples", "max_new_tokens",
         "train_token_cap_per_trial", "generation_token_cap_per_trial", "timeout_per_trial",
@@ -176,16 +221,20 @@ def parse_args(argv=None):
     )):
         parser.error("budgets and dimensions must be positive; max-trials may be zero")
     for key in (
-        "batch_size", "top_k", "min_positive_prompts",
+        "batch_size", "top_k", "min_positive_prompts", "max_correct_per_prompt",
         "min_fresh_supervised_tokens", "rollout_batch_size",
     ):
         val = getattr(args, key)
         if val is not None and val < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if args.warmup_steps is not None and args.warmup_steps < 0:
+        parser.error("--warmup-steps must be non-negative")
     for key in ("lr", "temperature"):
         val = getattr(args, key)
         if val is not None and (not math.isfinite(val) or val <= 0):
             parser.error(f"--{key.replace('_', '-')} must be finite and positive")
+    if args.eval_temperature is not None and (not math.isfinite(args.eval_temperature) or args.eval_temperature < 0):
+        parser.error("--eval-temperature must be finite and non-negative")
     return args
 
 
@@ -205,7 +254,13 @@ def protocol_for(args):
     arch = getattr(args, "arch", "dense")
     rounds = getattr(args, "rounds", 1)
     verifier = getattr(args, "verifier", "integer")
-    if backend == "torch" and arch == "dense" and rounds == 1 and verifier == "integer":
+    multi_temp = getattr(args, "temperatures", None) is not None
+    if multi_temp:
+        if arch == "dense":
+            study = f"rsi_{backend}_replay_temperature_{rounds}r_{verifier}_dev_only"
+        else:
+            study = f"rsi_{backend}_{arch}_replay_temperature_{rounds}r_{verifier}_dev_only"
+    elif backend == "torch" and arch == "dense" and rounds == 1 and verifier == "integer":
         study = "rsi_torch_replay_fraction_one_round_dev_only"
     elif arch == "dense":
         study = f"rsi_{backend}_replay_fraction_{rounds}r_{verifier}_dev_only"
@@ -239,15 +294,19 @@ def protocol_for(args):
     if getattr(args, "grad_accum_steps", 1) != 1:
         config["grad_accum_steps"] = args.grad_accum_steps
     for opt_key in (
-        "batch_size", "lr", "temperature", "top_k",
-        "min_positive_prompts", "min_fresh_supervised_tokens", "rollout_batch_size",
+        "batch_size", "lr", "lr_schedule", "warmup_steps",
+        "eval_temperature", "top_k",
+        "min_positive_prompts", "max_correct_per_prompt",
+        "min_fresh_supervised_tokens", "rollout_batch_size",
     ):
         opt_val = getattr(args, opt_key, None)
         if opt_val is not None:
             config[opt_key] = opt_val
+    if not multi_temp and getattr(args, "temperature", None) is not None:
+        config["temperature"] = args.temperature
     if getattr(args, "no_rollout_left_pad", False):
         config["rollout_left_pad"] = False
-    return {
+    proto = {
         "schema": PROTOCOL_SCHEMA,
         "study": study,
         "source_sha256": fingerprint(study_source_hashes(src)),
@@ -259,10 +318,17 @@ def protocol_for(args):
         "baseline": args.baseline,
         "config": config,
     }
+    if multi_temp:
+        proto["baseline_temperature"] = args.baseline_temperature
+    return proto
 
 
-def _prefix_cache_dir(workspace, scope, seed):
-    return Path(workspace) / "prefix_cache" / f"{scope}_{seed}"
+def _prefix_cache_dir(workspace, scope, seed, temperature=None):
+    if temperature is None:
+        return Path(workspace) / "prefix_cache" / f"{scope}_{seed}"
+    temp_val = float(temperature)
+    temp_tag = f"t{temp_val:g}_{fingerprint([temp_val])[:8]}"
+    return Path(workspace) / "prefix_cache" / f"{scope}_{seed}_{temp_tag}"
 
 
 def _can_use_prefix_cache(args):
@@ -352,15 +418,23 @@ def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
     for opt_attr, flag in (
         ("batch_size", "--batch-size"),
         ("lr", "--lr"),
-        ("temperature", "--temperature"),
+        ("lr_schedule", "--lr-schedule"),
+        ("warmup_steps", "--warmup-steps"),
+        ("eval_temperature", "--eval-temperature"),
         ("top_k", "--top-k"),
         ("min_positive_prompts", "--min-positive-prompts"),
+        ("max_correct_per_prompt", "--max-correct-per-prompt"),
         ("min_fresh_supervised_tokens", "--min-fresh-supervised-tokens"),
         ("rollout_batch_size", "--rollout-batch-size"),
     ):
         opt_val = getattr(args, opt_attr, None)
         if opt_val is not None:
             rsi_args += [flag, str(opt_val)]
+    trial_temp = plan.get("temperature")
+    if trial_temp is None:
+        trial_temp = getattr(args, "temperature", None)
+    if trial_temp is not None:
+        rsi_args += ["--temperature", str(trial_temp)]
     if getattr(args, "no_rollout_left_pad", False):
         rsi_args += ["--no-rollout-left-pad"]
     if verifier != "integer":
@@ -415,18 +489,24 @@ def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
         "logical_cost": logical_cost,
         "cached_cost": cached_cost,
         "reused_prefix": bool(summary.get("reused_prefix", False)),
+        "elapsed_seconds": summary.get("elapsed_seconds"),
         "stop_reason": summary["stop_reason"],
         "initial": summary["initial_dev"],
         "initial_model_sha256": initial.get("sha256") or fingerprint(initial.get("file_sha256", {})),
         "data_sha256": manifest["question_split_sha256"],
         "summary_sha256": sha256(root / "summary.json"),
     }
+    if trial_temp is not None:
+        proof["temperature"] = trial_temp
+    if getattr(args, "eval_temperature", None) is not None:
+        proof["eval_temperature"] = args.eval_temperature
     if not summary["rounds"]:
         return "infeasible", proof
     decision = summary["rounds"][-1]
     round_dir = root / f"round_{decision['round']:03d}"
     proof.update(
         actual_replay=decision["data"]["actual_replay_fraction"],
+        data=decision["data"],
         decision_sha256=sha256(round_dir / "decision.json"),
         rollout_sha256=sha256(round_dir / "rollouts.jsonl"),
     )
@@ -442,6 +522,10 @@ def run_trial(args, protocol, plan, directory, prefix_cache_dir=None):
         dev_sha256=sha256(dev_path),
         dev_scores=dev_scores,
         promoted=decision["promoted"],
+        gain_vs_initial=decision["gain"],
+        paired_ci95_vs_initial=decision["paired_ci95"],
+        newly_solvable_vs_initial=decision.get("newly_solvable_questions"),
+        lost_solvable_vs_initial=decision.get("lost_solvable_questions"),
         supervised_tokens=decision["supervised_tokens"],
     )
     if not all(math.isfinite(n) for n in [*proof["metrics"].values(), *proof["family_gains"].values()]):
@@ -470,7 +554,7 @@ def recall(memory, source_ids, target, min_gain=None, max_regression=None, requi
                 f"recall requires matching protocol schema (source={source.get('schema')}, "
                 f"target={target['schema']}); use --inspect-scope to review older scopes"
             )
-        if any(source.get(k) != target[k] for k in ("study", "baseline")):
+        if any(source.get(k) != target.get(k) for k in ("study", "baseline", "baseline_temperature")):
             raise ValueError("recall requires the same study, protocol schema and baseline ratio")
         changed = [k for k in target if k != "config" and source.get(k) != target[k]]
         changed.extend("config." + k for k, v in target["config"].items() if source.get("config", {}).get(k) != v)
@@ -484,7 +568,8 @@ def recall(memory, source_ids, target, min_gain=None, max_regression=None, requi
         ):
             entry = {"scope": source_id, "changed_fields": changed, **item}
             score = SOURCE_WEIGHT.get(item["finding"], 0.0) * proximity
-            per_ratio.setdefault(item["ratio"], []).append((score, proximity, entry))
+            arm_key = (item["ratio"], item["temperature"]) if "temperature" in item else item["ratio"]
+            per_ratio.setdefault(arm_key, []).append((score, proximity, entry))
 
     merged = {}
     for ratio, entries in per_ratio.items():
@@ -522,10 +607,20 @@ def run(args):
                     max_regression=getattr(args, "_max_regression_arg", None),
                     require_positive_ci=getattr(args, "require_positive_ci", False),
                 )
+                leaderboard = build_leaderboard(
+                    records,
+                    findings,
+                    scope["protocol"]["baseline"],
+                    sorted({r["seed"] for r in records}),
+                    baseline_temperature=scope["protocol"].get("baseline_temperature"),
+                    fixed_temperature=scope["protocol"].get("config", {}).get("temperature"),
+                )
                 return {
                     **scope,
                     "trials": records,
                     "findings": findings,
+                    "leaderboard": leaderboard,
+                    "best_arm": leaderboard[0] if leaderboard else None,
                     "reclaimed_trials": reclaimed_trials,
                     "this_invocation": [],
                 }
@@ -547,6 +642,8 @@ def run(args):
 
     def state():
         records = memory.records(scope_id) if memory.path.is_file() else []
+        temps = getattr(args, "temperatures", None)
+        base_temp = getattr(args, "baseline_temperature", None)
         findings = comparisons(
             records,
             args.baseline,
@@ -555,6 +652,8 @@ def run(args):
             args.min_gain,
             args.max_regression,
             require_positive_ci=getattr(args, "require_positive_ci", False),
+            temperatures=temps,
+            baseline_temperature=base_temp,
         )
         plan = next_trial(
             records,
@@ -564,9 +663,21 @@ def run(args):
             findings,
             recalled,
             retry_failed=getattr(args, "retry_failed", False),
+            temperatures=temps,
+            baseline_temperature=base_temp,
         )
-        blocked = blocked_seeds(records, args.baseline, args.seeds)
-        return records, findings, plan, blocked
+        blocked = blocked_seeds(
+            records, args.baseline, args.seeds, baseline_temperature=base_temp,
+        )
+        leaderboard = build_leaderboard(
+            records,
+            findings,
+            args.baseline,
+            args.seeds,
+            baseline_temperature=base_temp,
+            fixed_temperature=getattr(args, "temperature", None),
+        )
+        return records, findings, plan, blocked, leaderboard
 
     completed = []
     previous_sigterm = None
@@ -579,10 +690,11 @@ def run(args):
 
     try:
         while len(completed) < args.max_trials:
-            _, _, plan, _ = state()
+            _, _, plan, _, _ = state()
             if plan is None:
                 break
             directory = root / "trials" / uuid.uuid4().hex
+            plan_temp = plan.get("temperature")
             trial = memory.claim(
                 protocol,
                 plan["seed"],
@@ -590,10 +702,15 @@ def run(args):
                 directory,
                 plan=plan,
                 retry_failed=getattr(args, "retry_failed", False),
+                temperature=plan_temp,
             )
             if trial is None:  # Another worker claimed this key; reload its state.
                 continue
-            cache_dir = _prefix_cache_dir(root, scope_id, plan["seed"]) if _can_use_prefix_cache(args) else None
+            cache_dir = (
+                _prefix_cache_dir(root, scope_id, plan["seed"], temperature=plan_temp)
+                if _can_use_prefix_cache(args)
+                else None
+            )
             try:
                 directory.mkdir(parents=True)
                 target_fn = getattr(run_trial, "side_effect", None)
@@ -620,7 +737,7 @@ def run(args):
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
 
-    records, findings, plan, blocked = state()
+    records, findings, plan, blocked, leaderboard = state()
     recall_value = (
         args.recall_scope[0]
         if isinstance(args.recall_scope, list) and len(args.recall_scope) == 1
@@ -635,6 +752,8 @@ def run(args):
         "this_invocation": completed,
         "next_trial": plan,
         "findings": findings,
+        "leaderboard": leaderboard,
+        "best_arm": leaderboard[0] if leaderboard else None,
         "trials": records,
     }
 

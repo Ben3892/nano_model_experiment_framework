@@ -496,3 +496,104 @@ class ResearchTest(unittest.TestCase):
             self.assertEqual(hyp["candidate_ratio"], 0.5)
             self.assertEqual(len(hyp["source_evidence"]["all_sources"]), 2)
             self.assertEqual(planned["recall_scope"], [far_scope, close_scope])
+
+    def test_joint_ratio_temperature_search_cache_isolation_and_leaderboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "joint_ws"
+            argv = [
+                "--demo", "--workspace", str(ws),
+                "--baseline", "0.2", "--ratios", "0.2", "0.4",
+                "--temperatures", "0.5", "0.9", "--eval-temperature", "0.6",
+                "--lr-schedule", "cosine", "--warmup-steps", "1",
+                "--max-correct-per-prompt", "1",
+                "--seeds", "42", "--steps", "2", "--samples", "6", "--eval-samples", "2",
+                "--max-trials", "4",
+            ]
+            parsed = parse_args(argv)
+            proto = protocol_for(parsed)
+            self.assertEqual(proto["baseline_temperature"], 0.5)
+            self.assertEqual(proto["config"]["eval_temperature"], 0.6)
+            self.assertEqual(proto["config"]["lr_schedule"], "cosine")
+            self.assertEqual(proto["config"]["warmup_steps"], 1)
+            self.assertEqual(proto["config"]["max_correct_per_prompt"], 1)
+            self.assertNotIn("temperature", proto["config"])
+
+            report = run(parsed)
+            self.assertIsNone(report["next_trial"])
+            self.assertEqual(len(report["trials"]), 4)
+            by_arm = {(t["ratio"], t["temperature"]): t for t in report["trials"]}
+            self.assertEqual(set(by_arm), {(0.2, 0.5), (0.4, 0.5), (0.2, 0.9), (0.4, 0.9)})
+            for t in report["trials"]:
+                self.assertEqual(t["status"], "evaluated")
+
+            # Same (seed, temperature) arms share prefix cache; distinct temperatures stay isolated!
+            self.assertFalse(by_arm[(0.2, 0.5)]["evidence"]["reused_prefix"])
+            self.assertTrue(by_arm[(0.4, 0.5)]["evidence"]["reused_prefix"])
+            self.assertEqual(
+                by_arm[(0.2, 0.5)]["evidence"]["rollout_sha256"],
+                by_arm[(0.4, 0.5)]["evidence"]["rollout_sha256"],
+            )
+            self.assertFalse(by_arm[(0.2, 0.9)]["evidence"]["reused_prefix"])
+            self.assertTrue(by_arm[(0.4, 0.9)]["evidence"]["reused_prefix"])
+            self.assertEqual(
+                by_arm[(0.2, 0.9)]["evidence"]["rollout_sha256"],
+                by_arm[(0.4, 0.9)]["evidence"]["rollout_sha256"],
+            )
+            self.assertNotEqual(
+                by_arm[(0.2, 0.5)]["evidence"]["rollout_sha256"],
+                by_arm[(0.2, 0.9)]["evidence"]["rollout_sha256"],
+            )
+            # Shared eval_temperature ensures identical initial dev baseline across all 4 arms.
+            initials = [t["evidence"]["initial"] for t in report["trials"]]
+            self.assertTrue(all(init == initials[0] for init in initials))
+            # All 3 candidate arms have matched comparisons without unmatched_controls!
+            self.assertEqual(len(report["findings"]), 3)
+            for finding in report["findings"]:
+                self.assertIn("temperature", finding)
+                self.assertNotIn("excluded", finding["pairs"][0])
+
+            # Leaderboard ranks all 4 arms (including baseline) descending by mean_pass_at_1.
+            lb = report["leaderboard"]
+            self.assertEqual(len(lb), 4)
+            self.assertEqual([e["rank"] for e in lb], [1, 2, 3, 4])
+            self.assertEqual(report["best_arm"], lb[0])
+            self.assertEqual(sum(1 for e in lb if e["is_baseline"]), 1)
+            for a, b in zip(lb, lb[1:]):
+                self.assertGreaterEqual(a["mean_pass_at_1"], b["mean_pass_at_1"])
+
+            # --inspect-scope and --status reload 2D findings and leaderboard cleanly from SQLite.
+            inspected = run(parse_args(["--workspace", str(ws), "--inspect-scope", report["scope"]]))
+            self.assertEqual(len(inspected["trials"]), 4)
+            self.assertEqual(len(inspected["leaderboard"]), 4)
+            self.assertEqual(inspected["findings"], report["findings"])
+
+            # Single-value --temperatures degrades cleanly to legacy 1D protocol.
+            single_a = protocol_for(parse_args([
+                "--demo", "--workspace", str(ws), "--ratios", "0.4", "--temperature", "0.7",
+            ]))
+            single_b = protocol_for(parse_args([
+                "--demo", "--workspace", str(ws), "--ratios", "0.4", "--temperatures", "0.7",
+            ]))
+            self.assertEqual(single_a, single_b)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parse_args(["--demo", "--workspace", str(ws), "--temperature", "0.5", "--temperatures", "0.5", "0.8"])
+
+            # Migrating a legacy DB with UNIQUE(scope, seed, ratio) still allows 2D trials afterwards.
+            legacy_db = root / "legacy_migrated.sqlite3"
+            with sqlite3.connect(legacy_db) as conn:
+                conn.executescript("""
+                    CREATE TABLE scopes (id TEXT PRIMARY KEY, protocol TEXT NOT NULL);
+                    CREATE TABLE trials (
+                        id TEXT PRIMARY KEY, scope TEXT NOT NULL, seed INTEGER NOT NULL,
+                        ratio REAL NOT NULL, status TEXT NOT NULL, artifact TEXT NOT NULL,
+                        evidence TEXT, UNIQUE(scope, seed, ratio)
+                    );
+                """)
+            mem = Memory(legacy_db)
+            mem.initialize()
+            t1 = mem.claim(proto, 42, 0.2, root / "a", temperature=0.5)
+            t2 = mem.claim(proto, 42, 0.2, root / "b", temperature=0.9)
+            self.assertIsNotNone(t1)
+            self.assertIsNotNone(t2)
+            self.assertNotEqual(t1, t2)
