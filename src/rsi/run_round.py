@@ -1,6 +1,7 @@
 """Run a bounded verifier-guided recursive SFT experiment."""
 
 import argparse
+import gc
 import hashlib
 import inspect
 import json
@@ -15,10 +16,15 @@ import torch
 
 from ..contracts import SCHEMA_VERSION, CheckpointRef
 from ..megatron_patch_backend import check_gpus, check_patch_root
+from ..models.hf_model import HFCausalLM, hf_checkpoint_manifest, is_hf_checkpoint_dir
+from ..models.registry import list_architectures
 from ..train import (
+    _autocast_context,
     load_torch_checkpoint,
     main as train_main,
+    resolve_device,
     torch_config_from_args,
+    validate_device_spec,
     write_json,
 )
 from ..utils import file_sha256
@@ -33,8 +39,15 @@ def parse_args(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", action="store_true", help="use the toy math fixture and bootstrap a seed checkpoint")
     source.add_argument("--data-dir", type=Path, help="directory with rollout/replay/monitor/dev/blind JSONL splits")
-    parser.add_argument("--init-from", type=Path, help="Torch checkpoint file or Patch checkpoint directory")
+    parser.add_argument("--init-from", type=Path, help="Torch checkpoint file, HF model dir, or Patch checkpoint directory")
     parser.add_argument("--backend", choices=("torch", "megatron-patch"), default="torch")
+    parser.add_argument("--arch", choices=list_architectures(), default="dense")
+    parser.add_argument("--hf-model", type=str, default=None, help="base HF CausalLM dir for --demo --arch hf")
+    parser.add_argument("--hf-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
+    parser.add_argument("--hf-use-kernels", action="store_true", default=False)
+    parser.add_argument("--device", type=validate_device_spec, default="cpu", help="target device: auto, cpu, cuda, cuda:N, or mps")
+    parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default="none")
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--patch-root", type=Path, help="Pai-Megatron-Patch checkout")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--generator-mode", choices=("recursive", "frozen"), default="recursive")
@@ -83,14 +96,26 @@ def parse_args(argv=None):
     if args.backend == "megatron-patch":
         if args.demo or not args.patch_root:
             parser.error("Patch RSI requires --patch-root, --data-dir and --init-from")
+        if args.arch != "dense":
+            parser.error(f"--arch {args.arch} is only supported for --backend torch")
         if args.reuse_rollout:
             parser.error("--reuse-rollout is only supported for --backend torch")
         args.patch_root = args.patch_root.resolve()
     elif args.patch_root:
         parser.error("--patch-root requires --backend megatron-patch")
+    if args.arch == "hf":
+        if args.demo and not args.hf_model:
+            parser.error("--demo with --arch hf requires --hf-model")
+        if args.reuse_rollout:
+            parser.error("--reuse-rollout is not supported for --arch hf")
+        if args.hf_model and Path(args.hf_model).expanduser().exists():
+            args.hf_model = str(Path(args.hf_model).expanduser().resolve())
+    elif args.hf_model or args.hf_dtype != "auto" or args.hf_use_kernels:
+        parser.error("--hf-model, --hf-dtype, and --hf-use-kernels require --arch hf")
     for key in (
         "dsh_timeout", "rounds", "patience", "steps", "demo_bootstrap_steps", "seq_len",
         "num_layers", "hidden_size", "intermediate_size", "num_heads", "batch_size",
+        "grad_accum_steps",
         "samples", "eval_samples", "top_k", "max_new_tokens", "min_positive_prompts",
         "min_fresh_supervised_tokens", "max_fresh_supervised_tokens", "max_generated_tokens",
         "max_train_tokens", "seed",
@@ -215,15 +240,26 @@ def fit(args, directory, rows, monitor, steps, seed, parent=None, lr=None):
     write_jsonl(valid_file, map(as_sft, monitor))
     output = directory / "training"
     effective_lr = args.lr if lr is None else lr
+    arch = getattr(args, "arch", "dense")
     command = [
         "--stage", "sft", "--output", str(output), "--steps", str(steps),
         "--seq-len", str(args.seq_len), "--batch-size", str(args.batch_size), "--seed", str(seed),
         "--lr", str(effective_lr), "--train-data", str(train_file), "--valid-data", str(valid_file),
+        "--arch", str(arch),
+        "--device", str(getattr(args, "device", "cpu")),
+        "--amp", str(getattr(args, "amp", "none")),
+        "--grad-accum-steps", str(getattr(args, "grad_accum_steps", 1)),
         "--num-layers", str(getattr(args, "num_layers", 2)),
         "--hidden-size", str(getattr(args, "hidden_size", 128)),
         "--intermediate-size", str(getattr(args, "intermediate_size", 256)),
         "--num-heads", str(getattr(args, "num_heads", 4)),
     ]
+    if arch == "hf":
+        command += ["--hf-dtype", str(getattr(args, "hf_dtype", "auto"))]
+        if getattr(args, "hf_use_kernels", False):
+            command += ["--hf-use-kernels"]
+        if parent is None and getattr(args, "hf_model", None):
+            command += ["--hf-model", str(args.hf_model)]
     if args.backend == "megatron-patch":
         parent.check_tracker()
         command += [
@@ -240,6 +276,10 @@ def fit(args, directory, rows, monitor, steps, seed, parent=None, lr=None):
     checkpoint = Path(result["checkpoint"])
     if args.backend == "megatron-patch":
         return PatchCheckpoint.read(checkpoint, args.seq_len), result.get("supervised_tokens")
+    if arch == "hf":
+        if not is_hf_checkpoint_dir(checkpoint):
+            raise RuntimeError(f"missing HF checkpoint directory: {checkpoint}")
+        return checkpoint, result["supervised_tokens"]
     if not checkpoint.is_file():
         raise RuntimeError(f"missing Torch checkpoint: {checkpoint}")
     return checkpoint, result["supervised_tokens"]
@@ -249,15 +289,50 @@ def checkpoint_path(checkpoint):
     return checkpoint.root if isinstance(checkpoint, PatchCheckpoint) else checkpoint
 
 
-def _load_torch_cached(checkpoint, model_cache=None):
+def _clear_model_cache(model_cache, device):
+    if model_cache:
+        model_cache.clear()
+        if device.type == "cuda":
+            gc.collect()
+            torch.cuda.empty_cache()
+
+
+def _load_torch_cached(checkpoint, model_cache=None, *, args=None):
     resolved = Path(checkpoint).resolve()
+    device = resolve_device(getattr(args, "device", "cpu")) if args is not None else torch.device("cpu")
+    amp = getattr(args, "amp", "none") if args is not None else "none"
+    hf_dtype = getattr(args, "hf_dtype", "auto") if args is not None else "auto"
+    hf_use_kernels = getattr(args, "hf_use_kernels", False) if args is not None else False
+
+    if is_hf_checkpoint_dir(resolved):
+        cfg_stat = (resolved / "config.json").stat()
+        key = ("hf", str(resolved), str(device), cfg_stat.st_mtime_ns, cfg_stat.st_size)
+        if model_cache is not None and key in model_cache:
+            return model_cache[key]
+        if model_cache is not None and device.type == "cuda":
+            _clear_model_cache(model_cache, device)
+        model = HFCausalLM.from_pretrained(
+            resolved,
+            dtype=hf_dtype,
+            device=device,
+            amp=amp,
+            frozen=True,
+            use_kernels=hf_use_kernels,
+        )
+        if model_cache is not None:
+            model_cache[key] = model
+        return model
+
     if model_cache is None:
-        return load_torch_checkpoint(resolved)
+        model = load_torch_checkpoint(resolved)
+        return model.to(device) if device.type != "cpu" else model
     stat = resolved.stat()
-    key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    key = (str(resolved), str(device), stat.st_mtime_ns, stat.st_size)
     model = model_cache.get(key)
     if model is None:
         model = load_torch_checkpoint(resolved)
+        if device.type != "cpu":
+            model = model.to(device)
         model_cache[key] = model
     return model
 
@@ -265,7 +340,7 @@ def _load_torch_cached(checkpoint, model_cache=None):
 def sample_checkpoint(checkpoint, questions, count, args, seed, path, model_cache=None):
     if isinstance(checkpoint, PatchCheckpoint):
         return sample_patch(checkpoint, questions, count, args, seed, path)
-    model = _load_torch_cached(checkpoint, model_cache=model_cache)
+    model = _load_torch_cached(checkpoint, model_cache=model_cache, args=args)
     return sample(model, questions, count, args, seed, verifier=getattr(args, "verifier", "integer"))
 
 
@@ -294,6 +369,10 @@ def save_best(root, checkpoint, round_number, scores):
 def run(args):
     started = time.monotonic()
     torch.set_num_threads(1)
+    arch = getattr(args, "arch", "dense")
+    device = resolve_device(getattr(args, "device", "cpu"))
+    amp = getattr(args, "amp", "none")
+    _autocast_context(device, amp)
     if args.backend == "megatron-patch":
         check_patch_root(args.patch_root)
         check_gpus(1)
@@ -303,41 +382,60 @@ def run(args):
     executable = resolve_dsh(args.dsh_bin) if args.planner == "dsh" else None
     verifier = getattr(args, "verifier", "integer")
 
+    model_cache = {}
+    hf_codec = None
+    origin = None
+    init_sha256 = None
+    expected_config = None
     demo_staging = None
     try:
+        if arch == "hf":
+            init_source = Path(args.hf_model).expanduser().resolve() if args.demo else args.init_from.resolve()
+            if not is_hf_checkpoint_dir(init_source):
+                raise ValueError(f"missing or incomplete HF checkpoint directory: {init_source}")
+            hf_codec = _load_torch_cached(init_source, model_cache=model_cache, args=args)
+            if args.seq_len > hf_codec.config.max_seq_len:
+                raise ValueError(
+                    f"--seq-len ({args.seq_len}) exceeds HF model max_seq_len ({hf_codec.config.max_seq_len})"
+                )
+
         if args.demo:
             demo_staging = tempfile.TemporaryDirectory(prefix="nano-rsi-demo-")
             staging_data = Path(demo_staging.name) / "demo_data"
             make_demo(staging_data)
-            splits, hashes = load_splits(staging_data, args.seq_len, args.max_new_tokens, verifier=verifier)
+            splits, hashes = load_splits(
+                staging_data, args.seq_len, args.max_new_tokens, verifier=verifier, hf_adapter=hf_codec
+            )
         else:
-            splits, hashes = load_splits(args.data_dir, args.seq_len, args.max_new_tokens, verifier=verifier)
+            splits, hashes = load_splits(
+                args.data_dir, args.seq_len, args.max_new_tokens, verifier=verifier, hf_adapter=hf_codec
+            )
         if len(splits["monitor"]) < args.batch_size or (args.demo and len(splits["replay"]) < args.batch_size):
             raise ValueError("monitor and demo replay must provide at least one full training batch")
 
         dev_cost = len(splits["dev"]) * args.eval_samples * args.max_new_tokens
         blind_cost = 0 if args.skip_blind else len(splits["blind"]) * args.eval_samples * args.max_new_tokens
         rollout_cost = len(splits["rollout"]) * args.samples * args.max_new_tokens
-        step_cost = args.seq_len * args.batch_size
+        grad_accum = getattr(args, "grad_accum_steps", 1)
+        step_cost = args.seq_len * args.batch_size * grad_accum
         train_used = args.demo_bootstrap_steps * step_cost if args.demo else 0
         if train_used > args.max_train_tokens or dev_cost + 2 * blind_cost > args.max_generated_tokens:
             raise ValueError("budget does not cover baseline evaluation, reserved blind evaluation or demo bootstrap")
 
-        expected_config = torch_config_from_args(args)
-        origin = None
-        init_sha256 = None
-        if not args.demo:
-            if args.backend == "megatron-patch":
-                origin = PatchCheckpoint.read(args.init_from, args.seq_len)
-            else:
-                if not args.init_from.is_file():
-                    raise ValueError(f"missing Torch checkpoint: {args.init_from}")
-                model = load_torch_checkpoint(args.init_from)
-                if model.config != expected_config:
-                    raise ValueError(
-                        "initial Torch checkpoint config does not match expected model config and --seq-len"
-                    )
-                init_sha256 = file_sha256(args.init_from)
+        if arch != "hf":
+            expected_config = torch_config_from_args(args)
+            if not args.demo:
+                if args.backend == "megatron-patch":
+                    origin = PatchCheckpoint.read(args.init_from, args.seq_len)
+                else:
+                    if not args.init_from.is_file():
+                        raise ValueError(f"missing Torch checkpoint: {args.init_from}")
+                    model = load_torch_checkpoint(args.init_from)
+                    if model.config != expected_config:
+                        raise ValueError(
+                            "initial Torch checkpoint config does not match expected model config and --seq-len"
+                        )
+                    init_sha256 = file_sha256(args.init_from)
 
         reused_cache = None
         reused_manifest = None
@@ -352,10 +450,12 @@ def run(args):
         if demo_staging is not None:
             demo_staging.cleanup()
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
     manifest = {key: str(value.resolve()) if isinstance(value, Path) else value for key, value in vars(args).items()}
     write_json(root / "run.json", {"config": manifest, "question_split_sha256": hashes})
 
-    model_cache = {}
     supervised_used = 0
     cached_train_tokens = 0
     cached_generated_tokens = 0
@@ -367,18 +467,30 @@ def run(args):
     elif args.demo:
         directory = root / "seed"
         directory.mkdir()
+        if arch == "hf" and device.type == "cuda":
+            _clear_model_cache(model_cache, device)
         origin, supervised_used = fit(
             args, directory, list(map(as_sft, splits["replay"])),
             splits["monitor"], args.demo_bootstrap_steps, args.seed,
         )
+    elif arch == "hf":
+        origin = args.init_from.resolve()
     elif args.backend != "megatron-patch":
         origin = root / "initial_checkpoint.pt"
         shutil.copyfile(args.init_from, origin)
 
     if isinstance(origin, PatchCheckpoint):
         initial_metadata = origin.metadata()
+    elif arch == "hf":
+        origin_manifest = hf_checkpoint_manifest(origin)
+        initial_metadata = {
+            "path": str(origin),
+            "format": "hf",
+            "sha256": origin_manifest["sha256"],
+            "files_sha256": origin_manifest["files_sha256"],
+        }
     else:
-        model = _load_torch_cached(origin, model_cache=model_cache)
+        model = _load_torch_cached(origin, model_cache=model_cache, args=args)
         if model.config != expected_config:
             raise ValueError(
                 "initial Torch checkpoint config does not match expected model config and --seq-len"
@@ -410,6 +522,11 @@ def run(args):
     misses = 0
     outcomes = []
     reason = "round_limit"
+    token_counter = (
+        (lambda text: len(hf_codec.encode_response(text, add_eos=True)))
+        if hf_codec is not None
+        else None
+    )
 
     for number in range(1, args.rounds + 1):
         if generated_used + rollout_cost + dev_cost + 2 * blind_cost > args.max_generated_tokens:
@@ -437,6 +554,7 @@ def run(args):
         rows, data_report = select_sft(
             splits["rollout"], rollouts, splits["replay"], replay, args.seed + number,
             args.max_fresh_supervised_tokens,
+            token_counter=token_counter,
         )
         outcome = {
             "round": number, "parent": str(checkpoint_path(best)),
@@ -458,6 +576,9 @@ def run(args):
             outcomes.append(outcome)
             break
 
+        # Release cached GPU inference copy before in-process SFT allocates trainable weights + AdamW.
+        if arch == "hf" and device.type == "cuda":
+            _clear_model_cache(model_cache, device)
         candidate, supervised = fit(
             args, directory, rows, splits["monitor"], args.steps, args.seed + number,
             parent=best, lr=current_lr,
@@ -532,9 +653,19 @@ def run(args):
             )
             generated_used += blind_cost
         blind = {"blind_initial": metrics(blind_initial), "blind_best": metrics(blind_best)}
+
+    peak_memory_mb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0), 2)
+        if device.type == "cuda"
+        else None
+    )
+    if device.type == "cuda":
+        _clear_model_cache(model_cache, device)
+
     best_dev_metrics = metrics(best_scores)
     best_path = checkpoint_path(best)
     elapsed = round(time.monotonic() - started, 4)
+    evaluated_steps = sum(1 for r in outcomes if r.get("status") == "evaluated") * args.steps
     if isinstance(best, PatchCheckpoint):
         ckpt_ref = CheckpointRef(
             backend="megatron-patch",
@@ -543,20 +674,34 @@ def run(args):
             step=best.iteration,
             manifest={"iteration": best.iteration},
         ).to_dict()
+    elif arch == "hf":
+        best_manifest = hf_checkpoint_manifest(best_path)
+        ckpt_ref = CheckpointRef(
+            backend="torch",
+            format="hf",
+            path=str(best_path),
+            step=evaluated_steps,
+            sha256=best_manifest["sha256"],
+            manifest={"files_sha256": best_manifest["files_sha256"]},
+            metadata={"arch": "hf", "stage": "rsi"},
+        ).to_dict()
     else:
         ckpt_ref = CheckpointRef(
             backend="torch",
             format="pt",
             path=str(best_path),
-            step=sum(1 for r in outcomes if r.get("status") == "evaluated") * args.steps,
+            step=evaluated_steps,
             sha256=file_sha256(best_path) if Path(best_path).is_file() else None,
         ).to_dict()
     result = {
         "schema_version": SCHEMA_VERSION,
         "backend": args.backend,
+        "arch": arch,
+        "device": str(device),
+        "amp": amp,
         "stage": "rsi",
         "status": "completed",
-        "steps": sum(1 for r in outcomes if r.get("status") == "evaluated") * args.steps,
+        "steps": evaluated_steps,
         "elapsed_seconds": elapsed,
         "metrics": {
             "initial_dev_pass@1": initial.get("pass@1"),
@@ -579,6 +724,8 @@ def run(args):
         "reused_prefix": reused_cache is not None,
         "supervised_tokens": supervised_used, "rounds": outcomes,
     }
+    if peak_memory_mb is not None:
+        result["peak_memory_mb"] = peak_memory_mb
     if isinstance(best, PatchCheckpoint):
         result["best_checkpoint_metadata"] = best.metadata()
     write_json(root / "summary.json", result)

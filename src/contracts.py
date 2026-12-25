@@ -11,6 +11,7 @@ from __future__ import annotations
 import codecs
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -74,6 +75,15 @@ def file_sha256(path: Path | str, chunk_size: int = 1024 * 1024) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def manifest_sha256(manifest: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hex digest for a JSON-safe manifest mapping."""
+    validated = _validate_json_value(manifest, "manifest")
+    encoded = json.dumps(
+        validated, sort_keys=True, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def strip_ansi(text: str) -> str:
@@ -602,6 +612,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "VALID_RUN_STATUSES",
     "file_sha256",
+    "manifest_sha256",
     "strip_ansi",
     "CheckpointRef",
     "validate_checkpoint_ref",

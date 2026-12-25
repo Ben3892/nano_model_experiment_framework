@@ -1,8 +1,25 @@
-"""CLI and reference CPU/Torch runner for On-Policy Distillation (OPD)."""
+"""CLI and CPU/GPU runner for On-Policy Distillation (OPD).
+
+Supports:
+- Byte-token `DenseGPT` / `MoEGPT` checkpoints (`.pt`) and HuggingFace CausalLM
+  directories (`Qwen3.5-0.8B-Base`, SFT/OPD exports, or any local HF CausalLM).
+- First-class Teacher/Student device placement via `--device`, `--student-device`,
+  and `--teacher-device`:
+  - Explicit split placement (`--student-device cuda:0 --teacher-device cuda:1`
+    or `--student-device cuda:0 --teacher-device cpu`).
+  - Automatic placement (`--device auto` or `--device cuda`): automatically splits
+    Student onto `cuda:0` and frozen Teacher onto `cuda:1` when `>= 2` GPUs are
+    visible, or colocates both on `cuda:0` on single-GPU machines.
+- Memory-efficient cross-device routing: rollouts run with KV Cache on the
+  generating model's device, teacher logits are sliced to masked response+EOS
+  positions before routing to `student_device`, and full teacher/student logits
+  never coexist simultaneously on GPU.
+"""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import hashlib
 import inspect
@@ -35,6 +52,13 @@ from src.experiment_data import (
     validate_rows,
 )
 from src.models.dense_model import DenseGPTConfig
+from src.models.hf_model import (
+    HFCausalLM,
+    hf_checkpoint_manifest,
+    is_hf_checkpoint_dir,
+    is_hf_model,
+    save_hf_checkpoint,
+)
 from src.models.moe_model import MoEGPT, MoEGPTConfig
 from src.models.registry import (
     build_model,
@@ -43,9 +67,16 @@ from src.models.registry import (
     load_model_from_checkpoint,
     serialize_model_checkpoint,
 )
+from src.train import (
+    _autocast_context,
+    resolve_device,
+    validate_device_spec,
+    validate_hf_rows,
+)
 
 from .align import verify_tokenizer_alignment
 from .config import (
+    VALID_AMP_MODES,
     VALID_OBJECTIVES,
     VALID_TRAJECTORY_MODES,
     DistillationLossConfig,
@@ -53,7 +84,7 @@ from .config import (
     OPDConfig,
     TrajectorySourceConfig,
 )
-from .losses import distillation_loss
+from .losses import masked_distillation_loss
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -62,22 +93,187 @@ def _write_json(path: Path, value: Any) -> None:
     )
 
 
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda:0")
+    return device
+
+
+def _resolve_single_device(
+    spec: str,
+    *,
+    cuda_available: bool,
+    cuda_device_count: int,
+    mps_available: bool,
+) -> torch.device:
+    text = str(spec).strip()
+    if text == "cpu":
+        return torch.device("cpu")
+    if text == "mps":
+        if not mps_available:
+            raise ValueError("requested device 'mps', but MPS is not available")
+        return torch.device("mps")
+    if text == "cuda":
+        if not cuda_available or cuda_device_count < 1:
+            raise ValueError("requested device 'cuda', but CUDA is not available")
+        return torch.device("cuda:0")
+    if text.startswith("cuda:"):
+        idx = int(text.split(":", 1)[1])
+        if not cuda_available:
+            raise ValueError(f"requested device {text!r}, but CUDA is not available")
+        if idx < 0 or idx >= cuda_device_count:
+            raise ValueError(
+                f"requested device {text!r}, but only {cuda_device_count} CUDA device(s) are visible"
+            )
+        return torch.device(f"cuda:{idx}")
+    if text == "auto":
+        if cuda_available and cuda_device_count >= 1:
+            return torch.device("cuda:0")
+        if mps_available:
+            return torch.device("mps")
+        return torch.device("cpu")
+    return _normalize_device(resolve_device(text))
+
+
+def resolve_opd_devices(
+    device: str = "cpu",
+    student_device: Optional[str] = None,
+    teacher_device: Optional[str] = None,
+    *,
+    cuda_available: Optional[bool] = None,
+    cuda_device_count: Optional[int] = None,
+    mps_available: Optional[bool] = None,
+) -> Tuple[torch.device, torch.device, str]:
+    """Resolve `(student_device, teacher_device, placement_mode)` for OPD.
+
+    - Explicit `--student-device` / `--teacher-device` are strictly honored.
+    - When `--device` is `"auto"` or `"cuda"` without explicit per-role overrides:
+      - `>= 2` visible CUDA GPUs -> Student on `cuda:0`, Teacher on `cuda:1` (`split_devices`).
+      - `1` visible CUDA GPU -> both colocated on `cuda:0` (`colocated_single_device`).
+    """
+    has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    gpu_count = (
+        (torch.cuda.device_count() if has_cuda else 0)
+        if cuda_device_count is None
+        else int(cuda_device_count)
+    )
+    has_mps = (
+        (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        if mps_available is None
+        else bool(mps_available)
+    )
+
+    base = str(device).strip()
+    if base == "auto":
+        if has_cuda and gpu_count >= 2:
+            base_student, base_teacher = torch.device("cuda:0"), torch.device("cuda:1")
+        elif has_cuda and gpu_count == 1:
+            base_student, base_teacher = torch.device("cuda:0"), torch.device("cuda:0")
+        elif has_mps:
+            base_student = base_teacher = torch.device("mps")
+        else:
+            base_student = base_teacher = torch.device("cpu")
+    elif base == "cuda":
+        if not has_cuda or gpu_count < 1:
+            raise ValueError("requested --device cuda, but CUDA is not available")
+        if gpu_count >= 2:
+            base_student, base_teacher = torch.device("cuda:0"), torch.device("cuda:1")
+        else:
+            base_student, base_teacher = torch.device("cuda:0"), torch.device("cuda:0")
+    else:
+        resolved_base = _resolve_single_device(
+            base,
+            cuda_available=has_cuda,
+            cuda_device_count=gpu_count,
+            mps_available=has_mps,
+        )
+        base_student = base_teacher = resolved_base
+
+    s_dev = (
+        _resolve_single_device(
+            student_device,
+            cuda_available=has_cuda,
+            cuda_device_count=gpu_count,
+            mps_available=has_mps,
+        )
+        if student_device is not None
+        else base_student
+    )
+    t_dev = (
+        _resolve_single_device(
+            teacher_device,
+            cuda_available=has_cuda,
+            cuda_device_count=gpu_count,
+            mps_available=has_mps,
+        )
+        if teacher_device is not None
+        else base_teacher
+    )
+    s_dev = _normalize_device(s_dev)
+    t_dev = _normalize_device(t_dev)
+    placement_mode = "colocated_single_device" if s_dev == t_dev else "split_devices"
+    return s_dev, t_dev, placement_mode
+
+
+def _effective_amp_for_device(
+    device: torch.device, requested_amp: str, *, allow_cpu_downgrade: bool = False
+) -> str:
+    if requested_amp == "none":
+        return "none"
+    if device.type == "cpu":
+        if allow_cpu_downgrade:
+            return "none"
+        if requested_amp == "fp16":
+            raise ValueError("CPU AMP only supports bf16; use --amp bf16 or --amp none")
+        return requested_amp
+    if device.type == "mps" and requested_amp == "bf16":
+        if allow_cpu_downgrade:
+            return "none"
+        raise ValueError("MPS AMP does not support bf16; use --amp fp16 or --amp none")
+    return requested_amp
+
+
+def _model_device(model: nn.Module) -> torch.device:
+    for param in model.parameters():
+        return _normalize_device(param.device)
+    for buf in model.buffers():
+        return _normalize_device(buf.device)
+    return torch.device("cpu")
+
+
 def model_weights_sha256(model: nn.Module) -> str:
     """Compute a deterministic byte-level SHA-256 across all state_dict tensors."""
     digest = hashlib.sha256()
     for name, tensor in sorted(model.state_dict().items()):
-        cpu_copy = tensor.detach().cpu().contiguous().clone()
+        cpu_copy = tensor.detach().cpu().contiguous()
         digest.update(name.encode("utf-8"))
         digest.update(b"\x00")
         digest.update(str(cpu_copy.dtype).encode("utf-8"))
         digest.update(str(tuple(cpu_copy.shape)).encode("utf-8"))
-        digest.update(bytes(cpu_copy.untyped_storage()))
+        if cpu_copy.numel() > 0:
+            # Zero-copy C-buffer view via uint8 works for all dtypes (including bf16)
+            # and avoids Python-loop iteration over UntypedStorage on 1B+ parameter models.
+            digest.update(memoryview(cpu_copy.reshape(-1).view(torch.uint8).numpy()))
     return digest.hexdigest()
 
 
 def _supports_kv_cache(model: nn.Module) -> bool:
     params = inspect.signature(model.forward).parameters
     return "past_key_values" in params and "use_cache" in params
+
+
+def _opd_forward(
+    model: nn.Module,
+    input_ids: Tensor,
+    attention_mask: Optional[Tensor] = None,
+    *,
+    return_aux_loss: bool = False,
+) -> Any:
+    if is_hf_model(model):
+        return model(input_ids, attention_mask=attention_mask, use_cache=False)
+    if return_aux_loss and isinstance(model, MoEGPT):
+        return model(input_ids, return_aux_loss=True)
+    return model(input_ids)
 
 
 @torch.no_grad()
@@ -90,19 +286,72 @@ def _sample_responses_for_rows(
     temperature: float,
     top_k: Optional[int],
     generator: torch.Generator,
+    amp: str = "none",
 ) -> list[tuple[list[int], list[int]]]:
     """Generate response token sequences (ending at EOS or max_new_tokens) per row.
 
-    Masks out invalid control tokens (`> EOS`), preserves exact position indices
-    by grouping prompts with identical lengths, and uses KV Cache when supported.
+    Supports both HuggingFace `HFCausalLM` (via KV-cached `model.generate`) and
+    byte-token `DenseGPT`/`MoEGPT` models on CPU or CUDA.
     """
     was_training = model.training
     model.eval()
+    gen_device = _model_device(model)
+    effective_amp = _effective_amp_for_device(gen_device, amp, allow_cpu_downgrade=True)
     try:
-        prefixes = [sft_prompt_tokens(row["prompt"]) for row in rows]
-        results: list[Optional[tuple[list[int], list[int]]]] = [None] * len(rows)
+        if is_hf_model(model):
+            prefixes = [model.encode_prompt(row["prompt"]) for row in rows]
+            eos_id = int(model.eos_token_id)
+            results: list[Optional[tuple[list[int], list[int]]]] = [None] * len(rows)
 
-        groups: dict[int, list[int]] = {}
+            groups: dict[int, list[int]] = {}
+            for idx, prefix in enumerate(prefixes):
+                groups.setdefault(len(prefix), []).append(idx)
+
+            rng_devices = (
+                [gen_device.index if gen_device.index is not None else 0]
+                if gen_device.type == "cuda"
+                else []
+            )
+            for prefix_len, indices in groups.items():
+                allowed_new = min(max_new_tokens, seq_len + 1 - prefix_len)
+                if allowed_new < 1:
+                    raise ValueError(
+                        f"prompt length {prefix_len} leaves no room for response within seq_len={seq_len}"
+                    )
+                prompt_tensor = torch.tensor(
+                    [prefixes[i] for i in indices], dtype=torch.long, device=gen_device
+                )
+                attn_mask = torch.ones_like(prompt_tensor, dtype=torch.long)
+                step_seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
+                with torch.random.fork_rng(devices=rng_devices):
+                    torch.manual_seed(step_seed)
+                    if gen_device.type == "cuda":
+                        torch.cuda.manual_seed_all(step_seed)
+                    with _autocast_context(gen_device, effective_amp):
+                        output = model.generate(
+                            prompt_tensor,
+                            allowed_new,
+                            temperature=temperature,
+                            top_k=top_k,
+                            eos_token_id=eos_id,
+                            attention_mask=attn_mask,
+                            use_cache=True,
+                        )
+                suffixes = output[:, prefix_len:].tolist()
+                for local_idx, row_idx in enumerate(indices):
+                    seq = suffixes[local_idx]
+                    if eos_id in seq:
+                        seq = seq[: seq.index(eos_id) + 1]
+                    if not seq:
+                        seq = [eos_id]
+                    results[row_idx] = (prefixes[row_idx], [int(tok) for tok in seq])
+            return [item for item in results if item is not None]
+
+        # Byte-token DenseGPT / MoEGPT rollout path.
+        prefixes = [sft_prompt_tokens(row["prompt"]) for row in rows]
+        results = [None] * len(rows)
+
+        groups = {}
         for idx, prefix in enumerate(prefixes):
             groups.setdefault(len(prefix), []).append(idx)
 
@@ -118,21 +367,32 @@ def _sample_responses_for_rows(
                 )
 
             prompt_tensor = torch.tensor(
-                [prefixes[i] for i in indices], dtype=torch.long
+                [prefixes[i] for i in indices], dtype=torch.long, device=gen_device
             )
             group_size = len(indices)
             collected: list[list[int]] = [[] for _ in range(group_size)]
             finished = [False] * group_size
 
+            # Keep CPU generator untouched on CPU for exact reproducibility; fork a
+            # device-matched generator when sampling on CUDA.
+            if gen_device.type == "cpu":
+                sample_gen = generator
+            else:
+                step_seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
+                sample_gen = torch.Generator(device=gen_device).manual_seed(step_seed)
+
             generated = prompt_tensor
             past_key_values = None
-            if use_cache:
-                logits, past_key_values = model(generated[:, -max_model_seq:], use_cache=True)
-            else:
-                logits = model(generated[:, -max_model_seq:])
+            with _autocast_context(gen_device, effective_amp):
+                if use_cache:
+                    logits, past_key_values = model(
+                        generated[:, -max_model_seq:], use_cache=True
+                    )
+                else:
+                    logits = model(generated[:, -max_model_seq:])
 
             for step_idx in range(allowed_new):
-                next_logits = logits[:, -1, :vocab_limit]
+                next_logits = logits[:, -1, :vocab_limit].float()
                 if temperature == 0.0:
                     next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
                 else:
@@ -143,7 +403,7 @@ def _sample_responses_for_rows(
                         scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
                     probs = F.softmax(scaled, dim=-1)
                     next_token = torch.multinomial(
-                        probs, num_samples=1, generator=generator
+                        probs, num_samples=1, generator=sample_gen
                     )
 
                 for local_idx in range(group_size):
@@ -158,20 +418,21 @@ def _sample_responses_for_rows(
 
                 generated = torch.cat((generated, next_token), dim=1)
                 if step_idx + 1 < allowed_new:
-                    if use_cache and past_key_values is not None:
-                        cache_len = past_key_values[0][0].size(2)
-                        if cache_len + 1 <= max_model_seq:
-                            logits, past_key_values = model(
-                                next_token,
-                                past_key_values=past_key_values,
-                                use_cache=True,
-                            )
+                    with _autocast_context(gen_device, effective_amp):
+                        if use_cache and past_key_values is not None:
+                            cache_len = past_key_values[0][0].size(2)
+                            if cache_len + 1 <= max_model_seq:
+                                logits, past_key_values = model(
+                                    next_token,
+                                    past_key_values=past_key_values,
+                                    use_cache=True,
+                                )
+                            else:
+                                logits, past_key_values = model(
+                                    generated[:, -max_model_seq:], use_cache=True
+                                )
                         else:
-                            logits, past_key_values = model(
-                                generated[:, -max_model_seq:], use_cache=True
-                            )
-                    else:
-                        logits = model(generated[:, -max_model_seq:])
+                            logits = model(generated[:, -max_model_seq:])
 
             for local_idx, row_idx in enumerate(indices):
                 results[row_idx] = (prefixes[row_idx], collected[local_idx])
@@ -182,15 +443,18 @@ def _sample_responses_for_rows(
             model.train()
 
 
-def _pack_trajectories(
+def _pack_trajectories_with_attention_mask(
     trajectories: Sequence[tuple[list[int], list[int]]],
     seq_len: int,
-) -> Tuple[Tensor, Tensor, Tensor]:
-    """Pack `(prefix, response)` trajectories into `(inputs, labels, response_mask)`."""
+    *,
+    pad_id: int = PAD,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Pack `(prefix, response)` trajectories into `(inputs, labels, response_mask, attn_mask)`."""
     batch_size = len(trajectories)
-    inputs = torch.full((batch_size, seq_len), PAD, dtype=torch.long)
+    inputs = torch.full((batch_size, seq_len), pad_id, dtype=torch.long)
     labels = torch.full((batch_size, seq_len), IGNORE, dtype=torch.long)
     mask = torch.zeros((batch_size, seq_len), dtype=torch.bool)
+    attention_mask = torch.zeros((batch_size, seq_len), dtype=torch.long)
 
     for idx, (prefix, response) in enumerate(trajectories):
         if not response:
@@ -200,25 +464,52 @@ def _pack_trajectories(
             raise ValueError(
                 f"trajectory length {len(full)} exceeds seq_len + 1 ({seq_len + 1})"
             )
-        padded = full + [PAD] * (seq_len + 1 - len(full))
+        padded = full + [pad_id] * (seq_len + 1 - len(full))
         inputs[idx] = torch.tensor(padded[:-1], dtype=torch.long)
+        valid_len = min(len(full), seq_len)
+        attention_mask[idx, :valid_len] = 1
 
         start = len(prefix) - 1
         end = start + len(response)
         labels[idx, start:end] = torch.tensor(response, dtype=torch.long)
         mask[idx, start:end] = True
 
+    return inputs, labels, mask, attention_mask
+
+
+def _pack_trajectories(
+    trajectories: Sequence[tuple[list[int], list[int]]],
+    seq_len: int,
+    *,
+    pad_id: int = PAD,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Pack `(prefix, response)` trajectories into `(inputs, labels, response_mask)`."""
+    inputs, labels, mask, _ = _pack_trajectories_with_attention_mask(
+        trajectories, seq_len, pad_id=pad_id
+    )
     return inputs, labels, mask
 
 
 def _pack_sft_batch(
-    rows: Sequence[Mapping[str, str]], seq_len: int
-) -> Tuple[Tensor, Tensor, Tensor]:
+    rows: Sequence[Mapping[str, str]],
+    seq_len: int,
+    *,
+    hf_adapter: Optional[HFCausalLM] = None,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    if hf_adapter is not None:
+        encoded = [hf_adapter.encode_sft_example(row, seq_len) for row in rows]
+        inputs_list, labels_list, attn_list = zip(*encoded)
+        inputs = torch.tensor(inputs_list, dtype=torch.long)
+        labels = torch.tensor(labels_list, dtype=torch.long)
+        mask = labels.ne(IGNORE)
+        attn = torch.tensor(attn_list, dtype=torch.long)
+        return inputs, labels, mask, attn
     inputs_list, labels_list = zip(*(sft_example(row, seq_len) for row in rows))
     inputs = torch.tensor(inputs_list, dtype=torch.long)
     labels = torch.tensor(labels_list, dtype=torch.long)
     mask = labels.ne(IGNORE)
-    return inputs, labels, mask
+    attn = torch.ones_like(inputs, dtype=torch.long)
+    return inputs, labels, mask, attn
 
 
 def _deterministic_eval_batches(
@@ -226,17 +517,23 @@ def _deterministic_eval_batches(
     seq_len: int,
     batch_size: int,
     eval_batches: int,
-) -> list[Tuple[Tensor, Tensor, Tensor]]:
-    batches: list[Tuple[Tensor, Tensor, Tensor]] = []
+    *,
+    hf_adapter: Optional[HFCausalLM] = None,
+) -> list[Tuple[Tensor, Tensor, Tensor, Tensor]]:
+    batches: list[Tuple[Tensor, Tensor, Tensor, Tensor]] = []
     max_rows = min(len(rows), eval_batches * batch_size)
     for start in range(0, max_rows, batch_size):
         chunk = rows[start : start + batch_size]
         if chunk:
-            batches.append(_pack_sft_batch(chunk, seq_len))
+            batches.append(_pack_sft_batch(chunk, seq_len, hf_adapter=hf_adapter))
     return batches
 
 
 def _build_student_from_args(args: argparse.Namespace) -> nn.Module:
+    if args.student_arch == "hf":
+        raise ValueError(
+            "--student-arch hf requires --student-checkpoint pointing to a local HF CausalLM directory"
+        )
     if args.student_arch == "dense":
         config = DenseGPTConfig(
             vocab_size=VOCAB_SIZE,
@@ -267,14 +564,68 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--teacher-checkpoint",
         type=Path,
         required=True,
-        help="Frozen teacher Torch checkpoint (.pt)",
+        help="Frozen teacher checkpoint: Torch .pt file or local HF CausalLM directory",
     )
     parser.add_argument(
         "--student-checkpoint",
         type=Path,
-        help="Optional student Torch checkpoint (.pt); if omitted, initializes a fresh student",
+        help="Optional student checkpoint (.pt file or local HF CausalLM directory); "
+        "if omitted for byte-token models, initializes a fresh student",
     )
     parser.add_argument("--output", type=Path, required=True, help="New output run directory")
+
+    # Device placement and precision options.
+    parser.add_argument(
+        "--device",
+        type=validate_device_spec,
+        default="cpu",
+        help="base device (auto, cpu, cuda, cuda:N, mps); auto/cuda auto-splits across "
+        "cuda:0 (student) & cuda:1 (teacher) when >=2 GPUs are visible",
+    )
+    parser.add_argument(
+        "--student-device",
+        type=validate_device_spec,
+        default=None,
+        help="explicit device for trainable student (e.g. cuda:0)",
+    )
+    parser.add_argument(
+        "--teacher-device",
+        type=validate_device_spec,
+        default=None,
+        help="explicit device for frozen teacher (e.g. cuda:1 or cpu)",
+    )
+    parser.add_argument(
+        "--amp",
+        choices=sorted(VALID_AMP_MODES),
+        default="none",
+        help="mixed precision mode (none, bf16, fp16)",
+    )
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--num-threads", type=int, default=1)
+    parser.add_argument(
+        "--hf-dtype",
+        choices=("auto", "float32", "bfloat16", "float16"),
+        default="auto",
+        help="default weight dtype when loading HF checkpoints",
+    )
+    parser.add_argument(
+        "--teacher-dtype",
+        choices=("auto", "float32", "bfloat16", "float16"),
+        default=None,
+        help="optional override weight dtype for HF teacher",
+    )
+    parser.add_argument(
+        "--student-dtype",
+        choices=("auto", "float32", "bfloat16", "float16"),
+        default=None,
+        help="optional override weight dtype for HF student",
+    )
+    parser.add_argument(
+        "--hf-use-kernels",
+        action="store_true",
+        default=False,
+        help="enable HF Hub kernels for HF models (disabled by default for Qwen3.5 stability)",
+    )
 
     # Student architecture options (used when --student-checkpoint is omitted).
     parser.add_argument(
@@ -321,7 +672,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     args = parser.parse_args(argv)
 
-    for key in ("steps", "seq_len", "batch_size", "eval_batches", "seed", "max_new_tokens"):
+    for key in (
+        "steps",
+        "seq_len",
+        "batch_size",
+        "eval_batches",
+        "seed",
+        "max_new_tokens",
+        "grad_accum_steps",
+        "num_threads",
+    ):
         if getattr(args, key) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
     if args.rollout_seed is None:
@@ -356,16 +716,82 @@ def _choose_mixed_split(
     return n_student, batch_size - n_student
 
 
+def _serialize_model_config(model: nn.Module) -> dict[str, Any]:
+    raw = asdict(model.config)
+    if "architectures" in raw and isinstance(raw["architectures"], tuple):
+        raw["architectures"] = list(raw["architectures"])
+    return raw
+
+
+def _load_endpoint_model(
+    path: Path,
+    *,
+    role: str,
+    device: torch.device,
+    amp: str,
+    frozen: bool,
+    hf_dtype: str,
+    hf_use_kernels: bool,
+) -> Tuple[nn.Module, str, CheckpointRef]:
+    if is_hf_checkpoint_dir(path):
+        manifest = hf_checkpoint_manifest(path)
+        nano = manifest.get("nano_checkpoint") or {}
+        model = HFCausalLM.from_pretrained(
+            path,
+            dtype=hf_dtype,
+            device=device,
+            amp=amp,
+            frozen=frozen,
+            use_kernels=hf_use_kernels,
+        )
+        ckpt_ref = CheckpointRef(
+            backend="torch",
+            format="hf",
+            path=str(path),
+            step=int(nano.get("step", 0)),
+            sha256=manifest["sha256"],
+            manifest={"files_sha256": manifest["files_sha256"]},
+            metadata={
+                "arch": "hf",
+                "stage": str(nano.get("stage", "base")),
+                "model_type": model.config.model_type,
+                "vocab_size": model.config.vocab_size,
+                "parameters": model.num_parameters(),
+            },
+        )
+        return model, "hf", ckpt_ref
+
+    if not path.is_file():
+        raise ValueError(f"missing {role} checkpoint: {path}")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    model = load_model_from_checkpoint(state)
+    model = model.to(device)
+    arch = infer_arch_from_model(model)
+    ckpt_ref = CheckpointRef(
+        backend="torch",
+        format="pt",
+        path=str(path),
+        step=int(state.get("step", 0)),
+        sha256=file_sha256(path),
+        metadata={
+            "arch": arch,
+            "stage": str(state.get("stage", "unknown")),
+            "parameters": model.num_parameters(),
+        },
+    )
+    return model, arch, ckpt_ref
+
+
 def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     """Execute a complete On-Policy Distillation run and write verified artifacts.
 
-    All checkpoint, data, and tokenizer alignment validations execute BEFORE
-    creating `args.output` so invalid launches never leave partial artifacts.
+    All device, checkpoint, data, and tokenizer alignment validations execute
+    BEFORE creating `args.output` so invalid launches never leave partial artifacts.
     """
     start_time = time.monotonic()
-    torch.set_num_threads(1)
+    torch.set_num_threads(getattr(args, "num_threads", 1))
 
-    # Validate trajectory and loss configs up front before loading weights or writing files.
+    # Validate trajectory, loss, and device placement contracts up front.
     trajectory_cfg = TrajectorySourceConfig(
         mode=args.trajectory_mode,
         student_ratio=args.student_ratio,
@@ -381,88 +807,128 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         token_mask="response_and_eos",
     )
 
-    if not args.teacher_checkpoint.is_file():
+    student_device, teacher_device, placement_mode = resolve_opd_devices(
+        getattr(args, "device", "cpu"),
+        getattr(args, "student_device", None),
+        getattr(args, "teacher_device", None),
+    )
+    requested_amp = getattr(args, "amp", "none")
+    grad_accum_steps = getattr(args, "grad_accum_steps", 1)
+    student_amp = _effective_amp_for_device(student_device, requested_amp, allow_cpu_downgrade=False)
+    teacher_amp = _effective_amp_for_device(
+        teacher_device,
+        requested_amp,
+        allow_cpu_downgrade=(placement_mode == "split_devices" and teacher_device.type == "cpu"),
+    )
+    # Eagerly validate autocast compatibility before loading weights.
+    _autocast_context(student_device, student_amp)
+    _autocast_context(teacher_device, teacher_amp)
+
+    if args.output.exists():
+        raise FileExistsError(f"output directory already exists: {args.output}")
+    if not (args.teacher_checkpoint.is_file() or is_hf_checkpoint_dir(args.teacher_checkpoint)):
         raise ValueError(f"missing teacher checkpoint: {args.teacher_checkpoint}")
-    if args.student_checkpoint is not None and not args.student_checkpoint.is_file():
+    if args.student_checkpoint is not None and not (
+        args.student_checkpoint.is_file() or is_hf_checkpoint_dir(args.student_checkpoint)
+    ):
         raise ValueError(f"missing student checkpoint: {args.student_checkpoint}")
 
     rows = {
         split: load_rows("sft", split, path)
         for split, path in (("train", args.train_data), ("valid", args.valid_data))
     }
-    for split, data in rows.items():
-        validate_rows("sft", data, args.seq_len, args.batch_size, split)
 
-    # Load and strictly freeze teacher.
-    teacher_state = torch.load(
-        args.teacher_checkpoint, map_location="cpu", weights_only=True
+    hf_dtype = getattr(args, "hf_dtype", "auto")
+    teacher_dtype = getattr(args, "teacher_dtype", None) or hf_dtype
+    student_dtype = getattr(args, "student_dtype", None) or hf_dtype
+    hf_use_kernels = getattr(args, "hf_use_kernels", False)
+
+    # Reset CUDA peak stats on all devices we will touch before allocating models.
+    cuda_devices = sorted(
+        {d for d in (student_device, teacher_device) if d.type == "cuda"},
+        key=lambda d: d.index or 0,
     )
-    teacher = load_model_from_checkpoint(teacher_state)
+    for cdev in cuda_devices:
+        torch.cuda.reset_peak_memory_stats(cdev)
+
+    # Load and strictly freeze teacher on teacher_device.
+    teacher, teacher_arch, teacher_ckpt_ref = _load_endpoint_model(
+        args.teacher_checkpoint,
+        role="teacher",
+        device=teacher_device,
+        amp=teacher_amp,
+        frozen=True,
+        hf_dtype=teacher_dtype,
+        hf_use_kernels=hf_use_kernels,
+    )
     teacher.eval()
     for param in teacher.parameters():
         param.requires_grad_(False)
-    teacher_arch = infer_arch_from_model(teacher)
     teacher_weights_before = model_weights_sha256(teacher)
-    teacher_ckpt_ref = CheckpointRef(
-        backend="torch",
-        format="pt",
-        path=str(args.teacher_checkpoint),
-        step=int(teacher_state.get("step", 0)),
-        sha256=file_sha256(args.teacher_checkpoint),
-        metadata={
-            "arch": teacher_arch,
-            "stage": str(teacher_state.get("stage", "unknown")),
-            "parameters": teacher.num_parameters(),
-        },
-    )
 
-    # Load or initialize student.
+    # Load or initialize student on student_device.
     torch.manual_seed(args.seed)
+    if student_device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
     student_init_ref: Optional[CheckpointRef] = None
     if args.student_checkpoint is not None:
-        student_state = torch.load(
-            args.student_checkpoint, map_location="cpu", weights_only=True
-        )
-        student = load_model_from_checkpoint(student_state)
-        student_arch = infer_arch_from_model(student)
-        student_init_ref = CheckpointRef(
-            backend="torch",
-            format="pt",
-            path=str(args.student_checkpoint),
-            step=int(student_state.get("step", 0)),
-            sha256=file_sha256(args.student_checkpoint),
-            metadata={
-                "arch": student_arch,
-                "stage": str(student_state.get("stage", "unknown")),
-                "parameters": student.num_parameters(),
-            },
+        student, student_arch, student_init_ref = _load_endpoint_model(
+            args.student_checkpoint,
+            role="student",
+            device=student_device,
+            amp=student_amp,
+            frozen=False,
+            hf_dtype=student_dtype,
+            hf_use_kernels=hf_use_kernels,
         )
     else:
-        student = _build_student_from_args(args)
+        if is_hf_model(teacher):
+            raise ValueError(
+                "HuggingFace OPD requires --student-checkpoint pointing to a local HF CausalLM directory"
+            )
+        student = _build_student_from_args(args).to(student_device)
         student_arch = infer_arch_from_model(student)
+
+    use_hf = is_hf_model(teacher) or is_hf_model(student)
+    expected_vocab = int(teacher.config.vocab_size) if use_hf else VOCAB_SIZE
 
     # Enforce strict tokenizer/vocab/seq_len alignment BEFORE creating output directory.
     alignment_cfg = verify_tokenizer_alignment(
-        teacher, student, VOCAB_SIZE, args.seq_len
+        teacher, student, expected_vocab, args.seq_len
     )
+
+    # Validate SFT splits against the active tokenizer (HF or byte-token).
+    if use_hf:
+        assert isinstance(student, HFCausalLM)
+        for split, data in rows.items():
+            validate_hf_rows("sft", data, args.seq_len, args.batch_size, split, student)
+        hf_adapter: Optional[HFCausalLM] = student
+        pad_id = student.pad_token_id
+    else:
+        for split, data in rows.items():
+            validate_rows("sft", data, args.seq_len, args.batch_size, split)
+        hf_adapter = None
+        pad_id = PAD
 
     teacher_endpoint = ModelEndpointConfig(
         path=str(args.teacher_checkpoint),
         checkpoint_ref=teacher_ckpt_ref,
         arch=teacher_arch,
-        model_config=asdict(teacher.config),
+        model_config=_serialize_model_config(teacher),
         parameters=teacher.num_parameters(),
         frozen=True,
         weights_sha256=teacher_weights_before,
+        device=str(teacher_device),
     )
     student_endpoint = ModelEndpointConfig(
         path=str(args.student_checkpoint) if args.student_checkpoint is not None else None,
         checkpoint_ref=student_init_ref,
         init_checkpoint_ref=student_init_ref,
         arch=student_arch,
-        model_config=asdict(student.config),
+        model_config=_serialize_model_config(student),
         parameters=student.num_parameters(),
         frozen=False,
+        device=str(student_device),
     )
     opd_config = OPDConfig(
         teacher=teacher_endpoint,
@@ -478,6 +944,11 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         weight_decay=args.weight_decay,
         grad_clip=args.grad_clip,
         seed=args.seed,
+        student_device=str(student_device),
+        teacher_device=str(teacher_device),
+        placement_mode=placement_mode,
+        amp=requested_amp,
+        grad_accum_steps=grad_accum_steps,
     )
 
     # All pre-flight checks succeeded; now create the output directory and persist config.
@@ -485,14 +956,19 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     _write_json(args.output / "opd_config.json", opd_config.to_dict())
 
     torch.manual_seed(args.seed)
+    if student_device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
     optimizer = torch.optim.AdamW(
         student.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
+    use_scaler = student_amp == "fp16" and student_device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
+
     data_gen = torch.Generator().manual_seed(args.seed)
     rollout_gen = torch.Generator().manual_seed(trajectory_cfg.seed)
 
     valid_batches = _deterministic_eval_batches(
-        rows["valid"], args.seq_len, args.batch_size, args.eval_batches
+        rows["valid"], args.seq_len, args.batch_size, args.eval_batches, hf_adapter=hf_adapter
     )
     if not valid_batches:
         raise ValueError("validation split produced zero evaluation batches")
@@ -504,16 +980,32 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         total_teacher_ce = 0.0
         total_kl = 0.0
         total_tokens = 0
-        for inputs, labels, mask in valid_batches:
-            s_logits = student(inputs)
-            t_logits = teacher(inputs)
-            _, stats = distillation_loss(
-                s_logits,
-                t_logits,
-                mask,
+        for inputs, labels, mask, attn in valid_batches:
+            # 1) Frozen teacher forward on teacher_device, slice masked positions, route to student_device.
+            inputs_t = inputs.to(teacher_device)
+            attn_t = attn.to(teacher_device)
+            mask_t = mask.to(teacher_device)
+            with _autocast_context(teacher_device, teacher_amp):
+                t_logits_full = _opd_forward(teacher, inputs_t, attn_t)
+            t_masked = t_logits_full[mask_t].detach().to(student_device)
+            del t_logits_full, inputs_t, attn_t, mask_t
+
+            # 2) Student forward on student_device, compute masked distillation loss.
+            inputs_s = inputs.to(student_device)
+            attn_s = attn.to(student_device)
+            mask_s = mask.to(student_device)
+            labels_s = labels.to(student_device)
+            with _autocast_context(student_device, student_amp):
+                s_logits_full = _opd_forward(student, inputs_s, attn_s)
+            s_masked = s_logits_full[mask_s]
+            del s_logits_full
+
+            _, stats = masked_distillation_loss(
+                s_masked,
+                t_masked,
                 objective=loss_cfg.objective,
                 temperature=loss_cfg.temperature,
-                labels=labels,
+                target_tokens=labels_s[mask_s],
                 sft_alpha=0.0,
             )
             n_tok = stats["supervised_tokens"]
@@ -545,137 +1037,210 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         train_rows = rows["train"]
         student.train()
         for step in range(1, args.steps + 1):
-            batch_indices = torch.randint(
-                len(train_rows), (args.batch_size,), generator=data_gen
-            ).tolist()
-            batch_rows = [train_rows[i] for i in batch_indices]
-
-            # Collect trajectories according to trajectory_source contract.
-            if trajectory_cfg.mode == "student_on_policy":
-                trajectories = _sample_responses_for_rows(
-                    student,
-                    batch_rows,
-                    seq_len=args.seq_len,
-                    max_new_tokens=trajectory_cfg.max_new_tokens,
-                    temperature=trajectory_cfg.temperature,
-                    top_k=trajectory_cfg.top_k,
-                    generator=rollout_gen,
-                )
-                n_student_traj = len(batch_rows)
-                n_teacher_traj = 0
-            elif trajectory_cfg.mode == "teacher_off_policy":
-                trajectories = _sample_responses_for_rows(
-                    teacher,
-                    batch_rows,
-                    seq_len=args.seq_len,
-                    max_new_tokens=trajectory_cfg.max_new_tokens,
-                    temperature=trajectory_cfg.temperature,
-                    top_k=trajectory_cfg.top_k,
-                    generator=rollout_gen,
-                )
-                n_student_traj = 0
-                n_teacher_traj = len(batch_rows)
-            else:
-                n_student_traj, n_teacher_traj = _choose_mixed_split(
-                    len(batch_rows), float(trajectory_cfg.student_ratio), rollout_gen
-                )
-                trajectories = []
-                if n_student_traj > 0:
-                    trajectories.extend(
-                        _sample_responses_for_rows(
-                            student,
-                            batch_rows[:n_student_traj],
-                            seq_len=args.seq_len,
-                            max_new_tokens=trajectory_cfg.max_new_tokens,
-                            temperature=trajectory_cfg.temperature,
-                            top_k=trajectory_cfg.top_k,
-                            generator=rollout_gen,
-                        )
-                    )
-                if n_teacher_traj > 0:
-                    trajectories.extend(
-                        _sample_responses_for_rows(
-                            teacher,
-                            batch_rows[n_student_traj:],
-                            seq_len=args.seq_len,
-                            max_new_tokens=trajectory_cfg.max_new_tokens,
-                            temperature=trajectory_cfg.temperature,
-                            top_k=trajectory_cfg.top_k,
-                            generator=rollout_gen,
-                        )
-                    )
-
-            total_student_trajectories += n_student_traj
-            total_teacher_trajectories += n_teacher_traj
-
-            traj_inputs, traj_labels, traj_mask = _pack_trajectories(
-                trajectories, args.seq_len
-            )
-
             optimizer.zero_grad(set_to_none=True)
-            with torch.no_grad():
-                teacher_logits = teacher(traj_inputs)
+            step_total_loss = 0.0
+            step_kl_loss = 0.0
+            step_sft_loss = 0.0
+            step_aux_loss = 0.0
+            step_teacher_nll = 0.0
+            step_student_nll = 0.0
+            step_supervised_tokens = 0
+            step_student_traj = 0
+            step_teacher_traj = 0
 
-            aux_loss_val = 0.0
-            if isinstance(student, MoEGPT):
-                student_logits, aux_loss = student(traj_inputs, return_aux_loss=True)
-            else:
-                student_logits = student(traj_inputs)
-                aux_loss = None
+            for _ in range(grad_accum_steps):
+                batch_indices = torch.randint(
+                    len(train_rows), (args.batch_size,), generator=data_gen
+                ).tolist()
+                batch_rows = [train_rows[i] for i in batch_indices]
 
-            loss_tensor, stats = distillation_loss(
-                student_logits,
-                teacher_logits,
-                traj_mask,
-                objective=loss_cfg.objective,
-                temperature=loss_cfg.temperature,
-                labels=traj_labels,
-                sft_alpha=0.0,
-            )
+                # 1) Collect trajectories on the respective generating model's device (with KV Cache).
+                if trajectory_cfg.mode == "student_on_policy":
+                    trajectories = _sample_responses_for_rows(
+                        student,
+                        batch_rows,
+                        seq_len=args.seq_len,
+                        max_new_tokens=trajectory_cfg.max_new_tokens,
+                        temperature=trajectory_cfg.temperature,
+                        top_k=trajectory_cfg.top_k,
+                        generator=rollout_gen,
+                        amp=student_amp,
+                    )
+                    n_student_traj = len(batch_rows)
+                    n_teacher_traj = 0
+                elif trajectory_cfg.mode == "teacher_off_policy":
+                    trajectories = _sample_responses_for_rows(
+                        teacher,
+                        batch_rows,
+                        seq_len=args.seq_len,
+                        max_new_tokens=trajectory_cfg.max_new_tokens,
+                        temperature=trajectory_cfg.temperature,
+                        top_k=trajectory_cfg.top_k,
+                        generator=rollout_gen,
+                        amp=teacher_amp,
+                    )
+                    n_student_traj = 0
+                    n_teacher_traj = len(batch_rows)
+                else:
+                    n_student_traj, n_teacher_traj = _choose_mixed_split(
+                        len(batch_rows), float(trajectory_cfg.student_ratio), rollout_gen
+                    )
+                    trajectories = []
+                    if n_student_traj > 0:
+                        trajectories.extend(
+                            _sample_responses_for_rows(
+                                student,
+                                batch_rows[:n_student_traj],
+                                seq_len=args.seq_len,
+                                max_new_tokens=trajectory_cfg.max_new_tokens,
+                                temperature=trajectory_cfg.temperature,
+                                top_k=trajectory_cfg.top_k,
+                                generator=rollout_gen,
+                                amp=student_amp,
+                            )
+                        )
+                    if n_teacher_traj > 0:
+                        trajectories.extend(
+                            _sample_responses_for_rows(
+                                teacher,
+                                batch_rows[n_student_traj:],
+                                seq_len=args.seq_len,
+                                max_new_tokens=trajectory_cfg.max_new_tokens,
+                                temperature=trajectory_cfg.temperature,
+                                top_k=trajectory_cfg.top_k,
+                                generator=rollout_gen,
+                                amp=teacher_amp,
+                            )
+                        )
 
-            # When sft_alpha > 0, mix ground-truth SFT supervision for the same batch rows.
-            if loss_cfg.sft_alpha > 0.0:
-                sft_inputs, sft_labels, sft_mask = _pack_sft_batch(
-                    batch_rows, args.seq_len
+                step_student_traj += n_student_traj
+                step_teacher_traj += n_teacher_traj
+
+                traj_inputs, traj_labels, traj_mask, traj_attn = (
+                    _pack_trajectories_with_attention_mask(
+                        trajectories, args.seq_len, pad_id=pad_id
+                    )
                 )
-                sft_logits = student(sft_inputs)
-                sft_ce = F.cross_entropy(
-                    sft_logits[sft_mask].float(), sft_labels[sft_mask], reduction="mean"
-                )
-                loss_tensor = loss_tensor + loss_cfg.sft_alpha * sft_ce
-                stats["sft_loss"] = float(sft_ce.detach().item())
-                stats["total_loss"] = float(loss_tensor.detach().item())
 
-            if aux_loss is not None and student.config.aux_loss_coef > 0.0:
-                aux_loss_val = float(aux_loss.detach().item())
-                loss_tensor = loss_tensor + student.config.aux_loss_coef * aux_loss
-                stats["total_loss"] = float(loss_tensor.detach().item())
+                # 2) Route token IDs to teacher_device, compute frozen teacher logits,
+                #    slice to masked response+EOS tokens, and route to student_device.
+                with torch.no_grad():
+                    t_inputs = traj_inputs.to(teacher_device)
+                    t_attn = traj_attn.to(teacher_device)
+                    t_mask = traj_mask.to(teacher_device)
+                    with _autocast_context(teacher_device, teacher_amp):
+                        t_logits_full = _opd_forward(teacher, t_inputs, t_attn)
+                    t_masked = t_logits_full[t_mask].detach().to(student_device)
+                    del t_logits_full, t_inputs, t_attn, t_mask
 
-            if not torch.isfinite(loss_tensor):
-                raise RuntimeError(f"non-finite OPD loss at step {step}")
+                # 3) Student forward + masked KL/JSD distillation loss on student_device.
+                s_inputs = traj_inputs.to(student_device)
+                s_attn = traj_attn.to(student_device)
+                s_mask = traj_mask.to(student_device)
+                s_labels = traj_labels.to(student_device)
+                aux_loss_val = 0.0
+                with _autocast_context(student_device, student_amp):
+                    if isinstance(student, MoEGPT):
+                        s_logits_full, aux_loss = _opd_forward(
+                            student, s_inputs, s_attn, return_aux_loss=True
+                        )
+                    else:
+                        s_logits_full = _opd_forward(student, s_inputs, s_attn)
+                        aux_loss = None
+                    s_masked = s_logits_full[s_mask]
+                    del s_logits_full
 
-            loss_tensor.backward()
+                    loss_tensor, stats = masked_distillation_loss(
+                        s_masked,
+                        t_masked,
+                        objective=loss_cfg.objective,
+                        temperature=loss_cfg.temperature,
+                        target_tokens=s_labels[s_mask],
+                        sft_alpha=0.0,
+                    )
+
+                    # When sft_alpha > 0, mix ground-truth SFT supervision for the same batch rows.
+                    if loss_cfg.sft_alpha > 0.0:
+                        sft_inputs, sft_labels, sft_mask, sft_attn = _pack_sft_batch(
+                            batch_rows, args.seq_len, hf_adapter=hf_adapter
+                        )
+                        sft_logits = _opd_forward(
+                            student,
+                            sft_inputs.to(student_device),
+                            sft_attn.to(student_device),
+                        )
+                        sft_mask_s = sft_mask.to(student_device)
+                        sft_labels_s = sft_labels.to(student_device)
+                        sft_ce = F.cross_entropy(
+                            sft_logits[sft_mask_s].float(),
+                            sft_labels_s[sft_mask_s],
+                            reduction="mean",
+                        )
+                        loss_tensor = loss_tensor + loss_cfg.sft_alpha * sft_ce
+                        stats["sft_loss"] = float(sft_ce.detach().item())
+                        stats["total_loss"] = float(loss_tensor.detach().item())
+
+                    if aux_loss is not None and student.config.aux_loss_coef > 0.0:
+                        aux_loss_val = float(aux_loss.detach().item())
+                        loss_tensor = loss_tensor + student.config.aux_loss_coef * aux_loss
+                        stats["total_loss"] = float(loss_tensor.detach().item())
+
+                if not torch.isfinite(loss_tensor):
+                    raise RuntimeError(f"non-finite OPD loss at step {step}")
+
+                scaled_loss = loss_tensor / float(grad_accum_steps)
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                step_total_loss += float(stats["total_loss"])
+                step_kl_loss += float(stats["kl_loss"])
+                step_sft_loss += float(stats["sft_loss"])
+                step_aux_loss += aux_loss_val
+                step_teacher_nll += float(stats["teacher_nll"])
+                step_student_nll += float(stats["student_nll"])
+                step_supervised_tokens += int(stats["supervised_tokens"])
+
+            if scaler is not None:
+                scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(
                 student.parameters(), args.grad_clip, error_if_nonfinite=True
             )
-            optimizer.step()
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
 
-            total_supervised_tokens += int(stats["supervised_tokens"])
-            train_kl_history.append(float(stats["kl_loss"]))
-            last_train_stats = dict(stats)
+            inv_acc = 1.0 / float(grad_accum_steps)
+            avg_stats = {
+                "total_loss": step_total_loss * inv_acc,
+                "kl_loss": step_kl_loss * inv_acc,
+                "sft_loss": step_sft_loss * inv_acc,
+                "aux_loss": step_aux_loss * inv_acc,
+                "teacher_nll": step_teacher_nll * inv_acc,
+                "student_nll": step_student_nll * inv_acc,
+                "supervised_tokens": step_supervised_tokens,
+            }
+            total_supervised_tokens += step_supervised_tokens
+            total_student_trajectories += step_student_traj
+            total_teacher_trajectories += step_teacher_traj
+            train_kl_history.append(avg_stats["kl_loss"])
+            last_train_stats = dict(avg_stats)
             write_metric(
                 {
                     "step": step,
                     "split": "train",
-                    "loss": stats["total_loss"],
-                    "kl_loss": stats["kl_loss"],
-                    "sft_loss": stats["sft_loss"],
-                    "aux_loss": aux_loss_val,
-                    "teacher_nll": stats["teacher_nll"],
-                    "student_nll": stats["student_nll"],
-                    "supervised_tokens": stats["supervised_tokens"],
-                    "student_trajectories": n_student_traj,
-                    "teacher_trajectories": n_teacher_traj,
+                    "loss": avg_stats["total_loss"],
+                    "kl_loss": avg_stats["kl_loss"],
+                    "sft_loss": avg_stats["sft_loss"],
+                    "aux_loss": avg_stats["aux_loss"],
+                    "teacher_nll": avg_stats["teacher_nll"],
+                    "student_nll": avg_stats["student_nll"],
+                    "supervised_tokens": avg_stats["supervised_tokens"],
+                    "student_trajectories": step_student_traj,
+                    "teacher_trajectories": step_teacher_traj,
                 }
             )
 
@@ -690,32 +1255,61 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             f"before={teacher_weights_before}, after={teacher_weights_after}"
         )
 
-    checkpoint_path = args.output / "checkpoint.pt"
-    torch.save(
-        serialize_model_checkpoint(
+    peak_memory_by_device_mb = {
+        str(cdev): round(torch.cuda.max_memory_allocated(cdev) / (1024.0 * 1024.0), 2)
+        for cdev in cuda_devices
+    }
+    peak_memory_mb = (
+        max(peak_memory_by_device_mb.values()) if peak_memory_by_device_mb else None
+    )
+
+    if use_hf:
+        assert isinstance(student, HFCausalLM)
+        checkpoint_path = args.output / "checkpoint"
+        student_ckpt_ref, _ = save_hf_checkpoint(
             student,
+            checkpoint_path,
             stage="opd",
             step=args.steps,
             extra={
                 "teacher_checkpoint": str(args.teacher_checkpoint),
                 "teacher_weights_sha256": teacher_weights_before,
                 "vocab_sha256": alignment_cfg.vocab_sha256,
+                "student_device": str(student_device),
+                "teacher_device": str(teacher_device),
+                "placement_mode": placement_mode,
             },
-        ),
-        checkpoint_path,
-    )
-    student_ckpt_ref = CheckpointRef(
-        backend="torch",
-        format="pt",
-        path=str(checkpoint_path),
-        step=args.steps,
-        sha256=file_sha256(checkpoint_path),
-        metadata={
-            "arch": student_arch,
-            "stage": "opd",
-            "parameters": student.num_parameters(),
-        },
-    )
+        )
+    else:
+        checkpoint_path = args.output / "checkpoint.pt"
+        torch.save(
+            serialize_model_checkpoint(
+                student,
+                stage="opd",
+                step=args.steps,
+                extra={
+                    "teacher_checkpoint": str(args.teacher_checkpoint),
+                    "teacher_weights_sha256": teacher_weights_before,
+                    "vocab_sha256": alignment_cfg.vocab_sha256,
+                    "student_device": str(student_device),
+                    "teacher_device": str(teacher_device),
+                    "placement_mode": placement_mode,
+                },
+            ),
+            checkpoint_path,
+        )
+        student_ckpt_ref = CheckpointRef(
+            backend="torch",
+            format="pt",
+            path=str(checkpoint_path),
+            step=args.steps,
+            sha256=file_sha256(checkpoint_path),
+            metadata={
+                "arch": student_arch,
+                "stage": "opd",
+                "parameters": student.num_parameters(),
+            },
+        )
 
     # Update final student contract with saved checkpoint & final weights fingerprint.
     final_student_endpoint = ModelEndpointConfig(
@@ -723,10 +1317,11 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         checkpoint_ref=student_ckpt_ref,
         init_checkpoint_ref=student_init_ref,
         arch=student_arch,
-        model_config=asdict(student.config),
+        model_config=_serialize_model_config(student),
         parameters=student.num_parameters(),
         frozen=False,
         weights_sha256=model_weights_sha256(student),
+        device=str(student_device),
     )
 
     elapsed_seconds = time.monotonic() - start_time
@@ -737,6 +1332,20 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         "tokenizer_alignment": alignment_cfg.to_dict(),
         "distillation_loss": loss_cfg.to_dict(),
     }
+
+    extra_fields: dict[str, Any] = {
+        "teacher_weights_unchanged": True,
+        "student_trajectories": total_student_trajectories,
+        "teacher_trajectories": total_teacher_trajectories,
+        "student_device": str(student_device),
+        "teacher_device": str(teacher_device),
+        "placement_mode": placement_mode,
+        "amp": requested_amp,
+        "grad_accum_steps": grad_accum_steps,
+    }
+    if peak_memory_mb is not None:
+        extra_fields["peak_memory_mb"] = peak_memory_mb
+        extra_fields["peak_memory_by_device_mb"] = peak_memory_by_device_mb
 
     run_summary = RunSummary(
         schema_version=SCHEMA_VERSION,
@@ -756,22 +1365,26 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             "final_student_nll": float(last_train_stats["student_nll"]),
         },
         tokens={
-            "train_token_slots": args.steps * args.batch_size * args.seq_len,
+            "train_token_slots": args.steps * args.batch_size * grad_accum_steps * args.seq_len,
             "supervised_tokens": total_supervised_tokens,
         },
         checkpoint=student_ckpt_ref,
         elapsed_seconds=elapsed_seconds,
-        extra={
-            "teacher_weights_unchanged": True,
-            "student_trajectories": total_student_trajectories,
-            "teacher_trajectories": total_teacher_trajectories,
-        },
+        extra=extra_fields,
     )
 
-    summary_payload = {
+    summary_payload: dict[str, Any] = {
         **run_summary.to_dict(),
         **contracts_payload,
+        "student_device": str(student_device),
+        "teacher_device": str(teacher_device),
+        "placement_mode": placement_mode,
+        "amp": requested_amp,
+        "grad_accum_steps": grad_accum_steps,
     }
+    if peak_memory_mb is not None:
+        summary_payload["peak_memory_mb"] = peak_memory_mb
+        summary_payload["peak_memory_by_device_mb"] = peak_memory_by_device_mb
     # Verify summary strictly conforms to unified RunSummary contract.
     validate_run_summary(summary_payload)
     _write_json(args.output / "summary.json", summary_payload)

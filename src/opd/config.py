@@ -15,6 +15,8 @@ VALID_TRAJECTORY_MODES = frozenset(
 VALID_ALIGNMENT_MODES = frozenset({"exact_vocab"})
 VALID_OBJECTIVES = frozenset({"reverse_kl", "forward_kl", "jsd"})
 VALID_TOKEN_MASKS = frozenset({"response_and_eos"})
+VALID_PLACEMENT_MODES = frozenset({"colocated_single_device", "split_devices"})
+VALID_AMP_MODES = frozenset({"none", "bf16", "fp16"})
 
 
 def _check_positive_int(value: Any, name: str) -> int:
@@ -51,6 +53,7 @@ class ModelEndpointConfig:
     parameters: Optional[int] = None
     frozen: bool = False
     weights_sha256: Optional[str] = None
+    device: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.path is not None and (not isinstance(self.path, str) or not self.path.strip()):
@@ -65,6 +68,8 @@ class ModelEndpointConfig:
             raise ValueError(f"frozen must be a bool, got {self.frozen!r}")
         if self.model_config is not None and not isinstance(self.model_config, dict):
             self.model_config = dict(self.model_config)
+        if self.device is not None and (not isinstance(self.device, str) or not self.device.strip()):
+            raise ValueError(f"device must be a non-empty string or None, got {self.device!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +87,7 @@ class ModelEndpointConfig:
             "parameters": self.parameters,
             "frozen": self.frozen,
             "weights_sha256": self.weights_sha256,
+            "device": self.device,
         }
 
 
@@ -248,6 +254,11 @@ class OPDConfig:
     weight_decay: float = 0.01
     grad_clip: float = 1.0
     seed: int = 42
+    student_device: str = "cpu"
+    teacher_device: str = "cpu"
+    placement_mode: str = "colocated_single_device"
+    amp: str = "none"
+    grad_accum_steps: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.teacher, ModelEndpointConfig):
@@ -277,6 +288,21 @@ class OPDConfig:
             self.grad_clip, "grad_clip", min_value=0.0, strict_min=True
         )
         self.seed = _check_positive_int(self.seed, "seed")
+        if not isinstance(self.student_device, str) or not self.student_device.strip():
+            raise ValueError(f"student_device must be a non-empty string, got {self.student_device!r}")
+        if not isinstance(self.teacher_device, str) or not self.teacher_device.strip():
+            raise ValueError(f"teacher_device must be a non-empty string, got {self.teacher_device!r}")
+        if self.placement_mode not in VALID_PLACEMENT_MODES:
+            raise ValueError(
+                f"placement_mode must be one of {sorted(VALID_PLACEMENT_MODES)}, got {self.placement_mode!r}"
+            )
+        if self.amp not in VALID_AMP_MODES:
+            raise ValueError(
+                f"amp must be one of {sorted(VALID_AMP_MODES)}, got {self.amp!r}"
+            )
+        self.grad_accum_steps = _check_positive_int(
+            self.grad_accum_steps, "grad_accum_steps"
+        )
 
     def contracts_dict(self) -> dict[str, Any]:
         """Return the five canonical OPD contract sections."""
@@ -291,6 +317,11 @@ class OPDConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             **self.contracts_dict(),
+            "device_placement": {
+                "student_device": self.student_device,
+                "teacher_device": self.teacher_device,
+                "placement_mode": self.placement_mode,
+            },
             "training": {
                 "steps": self.steps,
                 "seq_len": self.seq_len,
@@ -300,6 +331,8 @@ class OPDConfig:
                 "weight_decay": self.weight_decay,
                 "grad_clip": self.grad_clip,
                 "seed": self.seed,
+                "amp": self.amp,
+                "grad_accum_steps": self.grad_accum_steps,
             },
         }
 
@@ -309,6 +342,8 @@ __all__ = [
     "VALID_ALIGNMENT_MODES",
     "VALID_OBJECTIVES",
     "VALID_TOKEN_MASKS",
+    "VALID_PLACEMENT_MODES",
+    "VALID_AMP_MODES",
     "ModelEndpointConfig",
     "TrajectorySourceConfig",
     "TokenizerAlignmentConfig",

@@ -367,14 +367,60 @@ def _tokenizer_fingerprint(model_dir):
     return hashlib.sha256(encoded).hexdigest(), files
 
 
+def _canonical_tokenizer_json_fingerprint(model_dir):
+    root = Path(model_dir).resolve()
+    tok_json = root / "tokenizer.json"
+    if not tok_json.is_file():
+        return None
+    try:
+        tok_payload = json.loads(tok_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(tok_payload, dict):
+        return None
+    specials = {}
+    cfg_path = root / "tokenizer_config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if isinstance(cfg, dict):
+            for key in (
+                "eos_token",
+                "pad_token",
+                "bos_token",
+                "unk_token",
+                "additional_special_tokens",
+                "added_tokens_decoder",
+            ):
+                if key in cfg and cfg[key] is not None:
+                    specials[key] = cfg[key]
+    canonical = {"tokenizer_json": tok_payload, "special_tokens": specials}
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def check_hf_tokenizer_alignment(teacher_dir, student_dir):
     t_hash, t_files = _tokenizer_fingerprint(teacher_dir)
     s_hash, s_files = _tokenizer_fingerprint(student_dir)
-    if t_hash != s_hash:
-        raise ValueError(
-            f"teacher and student tokenizers are misaligned: teacher={sorted(t_files)} vs student={sorted(s_files)}"
-        )
-    return {"alignment_mode": "exact_hf_tokenizer_files", "tokenizer_sha256": t_hash, "files": t_files}
+    if t_hash == s_hash:
+        return {"alignment_mode": "exact_hf_tokenizer_files", "tokenizer_sha256": t_hash, "files": t_files}
+
+    # Fallback when one HF export omits redundant vocab.json/merges.txt or reformats JSON
+    # while preserving an identical canonical tokenizer.json + special token definitions.
+    t_canon = _canonical_tokenizer_json_fingerprint(teacher_dir)
+    s_canon = _canonical_tokenizer_json_fingerprint(student_dir)
+    if t_canon is not None and t_canon == s_canon:
+        return {
+            "alignment_mode": "canonical_hf_tokenizer_json",
+            "tokenizer_sha256": t_canon,
+            "teacher_files": t_files,
+            "student_files": s_files,
+        }
+    raise ValueError(
+        f"teacher and student tokenizers are misaligned: teacher={sorted(t_files)} vs student={sorted(s_files)}"
+    )
 
 
 def check_bridge_iteration(path):

@@ -18,7 +18,7 @@ def write_jsonl(path, rows):
             file.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def load_splits(directory, seq_len, max_new_tokens, verifier="integer"):
+def load_splits(directory, seq_len, max_new_tokens, verifier="integer", hf_adapter=None):
     active_verifier = get_verifier(verifier)
     seen_ids, seen_prompts, family_splits = set(), set(), {}
     splits, hashes = {}, {}
@@ -59,13 +59,23 @@ def load_splits(directory, seq_len, max_new_tokens, verifier="integer"):
                 raise ValueError(f"{location}: question family appears in multiple splits")
             seen_ids.add(question["id"])
             seen_prompts.add(prompt_key)
-            answer_bytes = len(byte_tokens(unicodedata.normalize("NFC", str(question["answer"]))))
-            if split in ("rollout", "dev", "blind") and (
-                len(sft_prompt_tokens(question["prompt"])) + max_new_tokens > seq_len
-                or answer_bytes + 1 > max_new_tokens
-            ):
-                raise ValueError(f"{location}: prompt or answer does not fit decoding budget")
-            sft_example(as_sft(question), seq_len)
+            if hf_adapter is not None:
+                prompt_len = len(hf_adapter.encode_prompt(question["prompt"]))
+                answer_len = len(hf_adapter.encode_response(str(question["answer"]), add_eos=False))
+                if split in ("rollout", "dev", "blind") and (
+                    prompt_len + max_new_tokens > seq_len
+                    or answer_len + 1 > max_new_tokens
+                ):
+                    raise ValueError(f"{location}: prompt or answer does not fit decoding budget")
+                hf_adapter.encode_sft_example(as_sft(question), seq_len)
+            else:
+                answer_bytes = len(byte_tokens(unicodedata.normalize("NFC", str(question["answer"]))))
+                if split in ("rollout", "dev", "blind") and (
+                    len(sft_prompt_tokens(question["prompt"])) + max_new_tokens > seq_len
+                    or answer_bytes + 1 > max_new_tokens
+                ):
+                    raise ValueError(f"{location}: prompt or answer does not fit decoding budget")
+                sft_example(as_sft(question), seq_len)
             questions.append(question)
         if not questions:
             raise ValueError(f"{path}: split is empty")
@@ -85,10 +95,16 @@ def select_sft(
     seed,
     max_fresh_tokens,
     max_replay_cycles=MAX_REPLAY_CYCLES,
+    token_counter=None,
 ):
     """Retain up to two unique correct responses per question."""
     if max_replay_cycles < 1:
         raise ValueError("max_replay_cycles must be positive")
+    count_tokens = (
+        (lambda text: len(text.encode("utf-8")) + 1)
+        if token_counter is None
+        else token_counter
+    )
     correct = {question["id"]: [] for question in questions}
     attempts, successes = Counter(), Counter()
     for row in rollouts:
@@ -118,7 +134,7 @@ def select_sft(
             if len(responses) <= variant:
                 continue
             response = responses[variant]
-            cost = len(response.encode("utf-8")) + 1
+            cost = count_tokens(response)
             if fresh_tokens + cost <= max_fresh_tokens:
                 selected.append((index, variant, {"prompt": question["prompt"], "response": response}))
                 fresh_tokens += cost
@@ -131,7 +147,7 @@ def select_sft(
         replay_pool = []
         for question in replay:
             row = as_sft(question)
-            replay_pool.append((row, len(row["response"].encode("utf-8")) + 1))
+            replay_pool.append((row, count_tokens(row["response"])))
         min_cost = min(cost for _, cost in replay_pool)
         while replay_tokens + min_cost <= target_replay_tokens:
             if replay_cycles >= max_replay_cycles:

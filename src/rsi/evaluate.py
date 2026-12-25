@@ -11,6 +11,8 @@ import unicodedata
 import torch
 
 from ..experiment_data import EOS, SPECIAL_TOKENS, byte_tokens, sft_prompt_tokens
+from ..models.hf_model import is_hf_model
+from ..train import _autocast_context
 
 INTEGER = re.compile(r"[+-]?[0-9]+")
 FLOAT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -136,42 +138,84 @@ def sample(model, questions, count, args, seed, verifier=None):
     model.eval()
     active_verifier = get_verifier(verifier if verifier is not None else getattr(args, "verifier", "integer"))
     device = _model_device(model)
-    rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
-    with torch.random.fork_rng(devices=rng_devices):
+    amp = getattr(args, "amp", "none")
+    effective_amp = "none" if (device.type == "cpu" and amp == "fp16") else amp
+    if torch.cuda.is_available():
+        cuda_idx = device.index if (device.type == "cuda" and device.index is not None) else torch.cuda.current_device()
+        rng_devices = [cuda_idx]
+    else:
+        rng_devices = []
+
+    use_hf = is_hf_model(model)
+    with torch.random.fork_rng(devices=rng_devices), torch.no_grad():
         for question in questions:
             raw_seed = hashlib.sha256(f"{seed}:{question['id']}".encode()).digest()
-            torch.manual_seed(int.from_bytes(raw_seed[:8], "big"))
-            prefix = sft_prompt_tokens(question["prompt"])
-            inputs = torch.tensor([prefix], dtype=torch.long, device=device).expand(count, -1).contiguous()
-            output = model.generate(
-                inputs,
-                args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                max_token_id=EOS,
-            )
-            for index, tokens in enumerate(output[:, len(prefix):].tolist()):
-                ended = EOS in tokens
-                if ended:
-                    tokens = tokens[:tokens.index(EOS)]
-                try:
-                    response = bytes(tokens).decode("utf-8")
-                except (UnicodeError, ValueError):
-                    response, result = None, "invalid_bytes"
-                else:
+            q_seed = int.from_bytes(raw_seed[:8], "big")
+            torch.manual_seed(q_seed)
+            if use_hf:
+                eos_id = int(model.eos_token_id)
+                prefix = model.encode_prompt(question["prompt"])
+                inputs = torch.tensor([prefix], dtype=torch.long, device=device).expand(count, -1).contiguous()
+                attention_mask = torch.ones_like(inputs, dtype=torch.long)
+                with _autocast_context(device, effective_amp):
+                    output = model.generate(
+                        inputs,
+                        args.max_new_tokens,
+                        temperature=args.temperature,
+                        top_k=args.top_k,
+                        eos_token_id=eos_id,
+                        attention_mask=attention_mask,
+                        use_cache=True,
+                    )
+                for index, tokens in enumerate(output[:, len(prefix):].tolist()):
+                    ended = eos_id in tokens
+                    if ended:
+                        tokens = tokens[:tokens.index(eos_id)]
+                    response = model.decode_tokens(tokens, skip_special_tokens=False)
                     if not ended:
                         result = "no_eos"
                     else:
                         normalized = unicodedata.normalize("NFC", response.strip())
-                        if any(token in normalized for token in SPECIAL_TOKENS):
-                            result = "reserved_token"
-                        elif len(prefix) + len(byte_tokens(normalized)) + 1 > args.seq_len:
+                        if len(prefix) + len(model.encode_response(normalized, add_eos=True)) > args.seq_len:
                             result = "too_long"
                         else:
                             result = active_verifier.verify(response, question["answer"], ended=True)
-                records.append({
-                    "id": question["id"], "sample": index, "response": response, "result": result,
-                })
+                    records.append({
+                        "id": question["id"], "sample": index, "response": response, "result": result,
+                    })
+            else:
+                prefix = sft_prompt_tokens(question["prompt"])
+                inputs = torch.tensor([prefix], dtype=torch.long, device=device).expand(count, -1).contiguous()
+                with _autocast_context(device, effective_amp):
+                    output = model.generate(
+                        inputs,
+                        args.max_new_tokens,
+                        temperature=args.temperature,
+                        top_k=args.top_k,
+                        max_token_id=EOS,
+                    )
+                for index, tokens in enumerate(output[:, len(prefix):].tolist()):
+                    ended = EOS in tokens
+                    if ended:
+                        tokens = tokens[:tokens.index(EOS)]
+                    try:
+                        response = bytes(tokens).decode("utf-8")
+                    except (UnicodeError, ValueError):
+                        response, result = None, "invalid_bytes"
+                    else:
+                        if not ended:
+                            result = "no_eos"
+                        else:
+                            normalized = unicodedata.normalize("NFC", response.strip())
+                            if any(token in normalized for token in SPECIAL_TOKENS):
+                                result = "reserved_token"
+                            elif len(prefix) + len(byte_tokens(normalized)) + 1 > args.seq_len:
+                                result = "too_long"
+                            else:
+                                result = active_verifier.verify(response, question["answer"], ended=True)
+                    records.append({
+                        "id": question["id"], "sample": index, "response": response, "result": result,
+                    })
     return records
 
 

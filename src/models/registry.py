@@ -10,9 +10,10 @@ import torch
 from torch import nn
 
 from .dense_model import DenseGPT, DenseGPTConfig
+from .hf_model import HFCausalLM, HFCausalLMConfig, is_hf_checkpoint_dir
 from .moe_model import MoEGPT, MoEGPTConfig
 
-ModelConfig = Union[DenseGPTConfig, MoEGPTConfig]
+ModelConfig = Union[DenseGPTConfig, MoEGPTConfig, HFCausalLMConfig]
 
 
 class ModelSpec(NamedTuple):
@@ -24,6 +25,7 @@ class ModelSpec(NamedTuple):
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     "dense": ModelSpec(DenseGPT, DenseGPTConfig),
+    "hf": ModelSpec(HFCausalLM, HFCausalLMConfig),
     "moe": ModelSpec(MoEGPT, MoEGPTConfig),
 }
 
@@ -45,7 +47,7 @@ def infer_arch_from_model(model: nn.Module) -> str:
 
 def build_model(
     arch: str,
-    config: Mapping[str, Any] | DenseGPTConfig | MoEGPTConfig,
+    config: Mapping[str, Any] | DenseGPTConfig | MoEGPTConfig | HFCausalLMConfig,
 ) -> nn.Module:
     """Instantiate a registered model from a config mapping or config dataclass."""
     if not isinstance(arch, str) or arch not in MODEL_REGISTRY:
@@ -90,14 +92,29 @@ def load_model_from_checkpoint(
     state: Mapping[str, Any] | Path | str,
     *,
     map_location: Any = "cpu",
+    hf_dtype: str = "auto",
+    hf_amp: str = "none",
+    hf_frozen: bool = False,
+    hf_use_kernels: bool = False,
 ) -> nn.Module:
-    """Load a registered model from a checkpoint dict (or `.pt` path).
+    """Load a registered model from a checkpoint dict, `.pt` file, or HF directory.
 
     Backward compatible with legacy `checkpoint.pt` dicts that omit `"arch"`,
     which default to `"dense"`.
     """
     if isinstance(state, (str, Path)):
-        loaded = torch.load(Path(state), map_location=map_location, weights_only=True)
+        path = Path(state)
+        if is_hf_checkpoint_dir(path):
+            device = map_location if isinstance(map_location, (torch.device, str)) else None
+            return HFCausalLM.from_pretrained(
+                path,
+                dtype=hf_dtype,
+                device=device,
+                amp=hf_amp,
+                frozen=hf_frozen,
+                use_kernels=hf_use_kernels,
+            )
+        loaded = torch.load(path, map_location=map_location, weights_only=True)
     else:
         loaded = state
 

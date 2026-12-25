@@ -444,7 +444,7 @@ class ResearchTest(unittest.TestCase):
             uncached_ws = root / "uncached"
             common = [
                 "--demo", "--ratios", "0.1", "0.5", "--seeds", "42",
-                "--steps", "2", "--samples", "2", "--eval-samples", "2", "--max-trials", "3",
+                "--steps", "2", "--samples", "6", "--eval-samples", "2", "--max-trials", "3",
             ]
             cached_report = run(parse_args([*common, "--workspace", str(cached_ws)]))
             uncached_report = run(parse_args([*common, "--workspace", str(uncached_ws), "--no-prefix-cache"]))
