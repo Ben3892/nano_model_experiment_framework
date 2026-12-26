@@ -309,9 +309,11 @@ python -m src.opd.run_opd --teacher-checkpoint runs/torch-sft/checkpoint.pt \
 ### 关键特性
 - **统一 Prompt / SFT / Rollout 编码**：三阶段共享 `User: {prompt}\nAssistant: ` 模板与 `IGNORE = -100` 响应掩码，自动处理 `pad_token_id == eos_token_id` 场景下的显式 `attention_mask` 与 KV Cache 生成。
 - **默认安全加载**：本地模型默认 `use_kernels=False` 与离线 `local_files_only=True`（可配合 `HF_HUB_OFFLINE=1 TORCH_COMPILE_DISABLE=1` 避免算子拉取与 inductor 编译卡顿）。
-- **OPD 一等公民级 Teacher / Student 设备放置**：
+- **OPD 一等公民级 Teacher / Student 设备放置与跨规模低显存优化**：
   - 使用 `--device auto` 或 `--device cuda` 且未单独指定角色设备时：检测到可见 GPU `>= 2` 时自动分离部署（Student 在 `cuda:0`、冻结 Teacher 在 `cuda:1`，`placement_mode="split_devices"`）；单卡机器自动因地制宜共置在 `cuda:0`（`placement_mode="colocated_single_device"`）。
-  - 也可通过 `--student-device` 与 `--teacher-device` 显式指定异卡（`cuda:0` + `cuda:1`）或异构跨设备（`cuda:0` + `cpu`）；跨设备路由仅传输 masked response+EOS 位置 logits，避免 `device mismatch` 且单卡共置两个 `0.8B` BF16 模型峰值显存可控。
+  - 也可通过 `--student-device` 与 `--teacher-device` 显式指定异卡（`cuda:0` + `cuda:1`）或异构跨设备（`cuda:0` + `cpu`）；跨设备路由仅传输 masked response+EOS 位置 logits，避免 `device mismatch`。
+  - **跨规模大词表低显存蒸馏与训练**：`HFCausalLM.forward_masked_logits` 在 `lm_head` 前按有效掩码切片隐藏态，避免实例化完整 `(B, T, 248320)` logits；`src/opd/losses.py` 提供自定义解析梯度分块 FP32 KL/JSD 与交叉熵（`--loss-chunk-size`，默认 `256`）；`src.train` 与 `src.opd.run_opd` 均支持 `--gradient-checkpointing`（HF 激活检查点）与 CUDA fused `AdamW`，单张 80GB A800 同卡共置 `Qwen3.5-4B` 冻结 Teacher + `Qwen3.5-0.8B` Student 峰值显存仅约 `23.4 GB`。
+  - **SFT 热启学习率调度与无标签题池 + Replay 防漂移**：`src.opd.run_opd` 支持 `--lr-schedule {constant,cosine}` 与 `--warmup-steps`；当 `--sft-alpha 0` 或指定 `--replay-data` 时，`--train-data` 支持仅含 `prompt` 的无标签探索题池（如 `rsi/rollout.jsonl`），并可通过 `--replay-data`、`--replay-fraction`、`--sft-alpha` 混入金标样本串行反传防漂移。
 - **原生 `src/opd` 与 `scripts/external_train.py verl-opd` 分工**：单机 1–2 卡实验优先使用本仓库原生 `src.opd.run_opd`（零 Ray/vLLM 依赖、开箱即用）；大规模多卡/多节点 FSDP + vLLM 吞吐扩展时，可将本仓库产出的标准 HF `checkpoint/` 目录直接传入 `scripts/external_train.py verl-opd`。
 
 ### 端到端运行示例（Qwen3.5-0.8B-Base）
@@ -332,15 +334,29 @@ python -m src.train --stage sft --arch hf --resume-from /tmp/qwen35-sft/checkpoi
   --train-data data/sft_train.jsonl --valid-data data/sft_valid.jsonl \
   --output /tmp/qwen35-sft-resume
 
-# 2) Stage 2: GPU OPD 在策略蒸馏
+# 2) Stage 2: GPU OPD 在策略蒸馏（支持同规模或跨规模同词表 Teacher -> SFT 热启 Student）
 # 单卡自动共置（1 GPU -> cuda:0 + cuda:0），多卡自动异卡分离（>=2 GPU -> cuda:0 + cuda:1）
 python -m src.opd.run_opd \
   --teacher-checkpoint /tmp/qwen35-sft/checkpoint \
   --student-checkpoint /root/models/Qwen3.5-0.8B-Base \
   --device auto --amp bf16 --trajectory-mode student_on_policy --objective reverse_kl \
   --seq-len 128 --max-new-tokens 16 --batch-size 4 --steps 30 --lr 5e-5 \
+  --lr-schedule cosine --warmup-steps 4 --gradient-checkpointing --loss-chunk-size 256 \
   --train-data data/sft_train.jsonl --valid-data data/sft_valid.jsonl \
   --output /tmp/qwen35-opd
+
+# 跨规模无标签题池 OPD + 金标 Replay 防漂移示例（如 Qwen3.5-4B Teacher -> 0.8B SFT Student）
+python -m src.opd.run_opd \
+  --teacher-checkpoint /tmp/qwen35-4b-teacher/checkpoint \
+  --student-checkpoint /tmp/qwen35-08b-seed-sft/checkpoint \
+  --student-device cuda:0 --teacher-device cuda:0 --amp bf16 \
+  --trajectory-mode student_on_policy --objective forward_kl --distill-temperature 1.5 \
+  --train-data data/rsi/rollout.jsonl --valid-data data/sft_valid.jsonl \
+  --replay-data data/rsi/replay.jsonl --sft-alpha 0.15 \
+  --seq-len 384 --max-new-tokens 192 --batch-size 4 --grad-accum-steps 4 --rollout-batch-size 16 \
+  --steps 60 --lr 2e-5 --lr-schedule cosine --warmup-steps 6 \
+  --gradient-checkpointing --loss-chunk-size 256 \
+  --output /tmp/qwen35-4b-to-08b-opd
 
 # 多卡显式异卡分离示例（或单卡上使用 --teacher-device cpu 做异构跨设备路由）
 python -m src.opd.run_opd \
