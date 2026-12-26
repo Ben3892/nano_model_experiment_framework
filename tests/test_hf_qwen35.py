@@ -528,6 +528,125 @@ class TinyQwen35EndToEndCPUTest(unittest.TestCase):
             self.assertEqual(rsi_summary["checkpoint"]["format"], "hf")
             self.assertTrue(is_hf_checkpoint_dir(Path(rsi_summary["best_checkpoint"])))
 
+    def test_tiny_qwen35_gradient_checkpointing_masked_logits_and_unlabeled_opd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base_dir = _create_tiny_qwen35_fixture(root / "tiny_qwen35_gc")
+
+            # 1) Exact forward + gradient equivalence: forward_masked_logits + gradient_checkpointing vs full forward.
+            ref_adapter = HFCausalLM.from_pretrained(base_dir, dtype="float32")
+            gc_adapter = HFCausalLM.from_pretrained(base_dir, dtype="float32", gradient_checkpointing=True)
+            self.assertTrue(gc_adapter.is_gradient_checkpointing)
+
+            torch.manual_seed(101)
+            x = torch.randint(0, 90, (2, 16), dtype=torch.long)
+            attn = torch.ones_like(x)
+            mask = torch.zeros_like(x, dtype=torch.bool)
+            mask[0, 5:12] = True
+            mask[1, 3:10] = True
+            targets = torch.randint(0, 90, (int(mask.sum().item()),), dtype=torch.long)
+
+            ref_adapter.train()
+            gc_adapter.train()
+            ref_logits = ref_adapter(x, attention_mask=attn, use_cache=False)[mask]
+            gc_logits = gc_adapter.forward_masked_logits(x, mask, attention_mask=attn)
+            self.assertTrue(torch.allclose(ref_logits, gc_logits, atol=1e-5, rtol=1e-4))
+
+            loss_ref = torch.nn.functional.cross_entropy(ref_logits, targets)
+            loss_gc = torch.nn.functional.cross_entropy(gc_logits, targets)
+            loss_ref.backward()
+            loss_gc.backward()
+            for (name, p_ref), (_, p_gc) in zip(
+                ref_adapter.named_parameters(), gc_adapter.named_parameters(), strict=True
+            ):
+                assert p_ref.grad is not None and p_gc.grad is not None, f"missing grad on {name}"
+                self.assertTrue(
+                    torch.allclose(p_ref.grad, p_gc.grad, atol=1e-4, rtol=1e-3),
+                    f"grad mismatch on {name}",
+                )
+
+            # 2) SFT with --gradient-checkpointing on TinyQwen35.
+            sft_dir = root / "sft_gc"
+            self.assertEqual(
+                train_main(
+                    [
+                        "--stage", "sft", "--arch", "hf", "--hf-model", str(base_dir),
+                        "--gradient-checkpointing",
+                        "--steps", "6", "--seq-len", "64", "--batch-size", "4",
+                        "--lr", "0.01", "--lr-schedule", "cosine", "--warmup-steps", "2",
+                        "--output", str(sft_dir),
+                    ],
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
+            sft_summary = json.loads((sft_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(sft_summary["gradient_checkpointing"])
+            self.assertLess(sft_summary["valid_loss"], sft_summary["initial_valid_loss"])
+            teacher_ckpt = Path(sft_summary["checkpoint"])
+
+            # 3) Unlabeled prompt-only HF OPD with --gradient-checkpointing, cosine LR, chunked KL, and gold replay.
+            from src.experiment_data import builtin_rows
+
+            unlabeled = root / "prompts_only.jsonl"
+            replay = root / "replay.jsonl"
+            valid = root / "valid.jsonl"
+            train_rows = builtin_rows("sft", "train")
+            unlabeled.write_text(
+                "\n".join(json.dumps({"prompt": r["prompt"]}) for r in train_rows[:32]) + "\n",
+                encoding="utf-8",
+            )
+            replay.write_text(
+                "\n".join(json.dumps(r) for r in train_rows[32:64]) + "\n",
+                encoding="utf-8",
+            )
+            valid.write_text(
+                "\n".join(json.dumps(r) for r in builtin_rows("sft", "valid")) + "\n",
+                encoding="utf-8",
+            )
+
+            opd_dir = root / "opd_gc_unlabeled"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = opd_main(
+                    [
+                        "--teacher-checkpoint", str(teacher_ckpt),
+                        "--student-checkpoint", str(base_dir),
+                        "--train-data", str(unlabeled),
+                        "--valid-data", str(valid),
+                        "--replay-data", str(replay),
+                        "--replay-fraction", "0.25",
+                        "--sft-alpha", "0.1",
+                        "--trajectory-mode", "mixed",
+                        "--student-ratio", "0.5",
+                        "--objective", "reverse_kl",
+                        "--gradient-checkpointing",
+                        "--loss-chunk-size", "8",
+                        "--lr", "0.01",
+                        "--lr-schedule", "cosine",
+                        "--warmup-steps", "2",
+                        "--max-new-tokens", "8",
+                        "--steps", "6",
+                        "--seq-len", "64",
+                        "--batch-size", "4",
+                        "--grad-accum-steps", "2",
+                        "--output", str(opd_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            opd_summary = json.loads((opd_dir / "summary.json").read_text(encoding="utf-8"))
+            validate_run_summary(opd_summary)
+            self.assertTrue(opd_summary["gradient_checkpointing"])
+            self.assertEqual(opd_summary["lr_schedule"], "cosine")
+            self.assertEqual(opd_summary["warmup_steps"], 2)
+            self.assertEqual(opd_summary["loss_chunk_size"], 8)
+            self.assertTrue(opd_summary["extra"]["prompt_only_train_data"])
+            self.assertTrue(opd_summary["extra"]["teacher_weights_unchanged"])
+            self.assertLess(
+                opd_summary["metrics"]["valid_kl_loss"],
+                opd_summary["metrics"]["initial_valid_kl_loss"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

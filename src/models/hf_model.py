@@ -403,6 +403,7 @@ class HFCausalLM(nn.Module):
 
         self.eos_token_id = int(self.config.eos_token_id)
         self.pad_token_id = int(self.config.pad_token_id)
+        self._gradient_checkpointing = False
         try:
             fwd_params = inspect.signature(self.model.forward).parameters
             self._accepts_position_ids = "position_ids" in fwd_params or any(
@@ -410,6 +411,17 @@ class HFCausalLM(nn.Module):
             )
         except (TypeError, ValueError):
             self._accepts_position_ids = False
+        base_model = getattr(self.model, "model", None)
+        if base_model is not None and callable(getattr(base_model, "forward", None)):
+            try:
+                base_params = inspect.signature(base_model.forward).parameters
+                self._base_accepts_position_ids = "position_ids" in base_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in base_params.values()
+                )
+            except (TypeError, ValueError):
+                self._base_accepts_position_ids = False
+        else:
+            self._base_accepts_position_ids = False
 
     @classmethod
     def from_model_and_tokenizer(
@@ -528,6 +540,7 @@ class HFCausalLM(nn.Module):
         amp: str = "none",
         frozen: bool = False,
         use_kernels: bool = False,
+        gradient_checkpointing: bool = False,
         local_files_only: Optional[bool] = None,
         prompt_prefix: str = DEFAULT_PROMPT_PREFIX,
         prompt_suffix: str = DEFAULT_PROMPT_SUFFIX,
@@ -578,7 +591,34 @@ class HFCausalLM(nn.Module):
         )
         if device is not None:
             adapter = adapter.to(torch.device(device))
+        if gradient_checkpointing and not frozen:
+            adapter.enable_gradient_checkpointing(use_reentrant=False)
         return adapter
+
+    @property
+    def is_gradient_checkpointing(self) -> bool:
+        return bool(self._gradient_checkpointing)
+
+    def enable_gradient_checkpointing(self, *, use_reentrant: bool = False) -> bool:
+        """Enable activation/gradient checkpointing on the underlying HF CausalLM."""
+        ckpt_kwargs = {"use_reentrant": bool(use_reentrant)}
+        act_fn = getattr(self.model, "activation_checkpointing_enable", None)
+        if callable(act_fn):
+            try:
+                act_fn(activation_checkpointing_kwargs=ckpt_kwargs)
+            except TypeError:
+                act_fn()
+            self._gradient_checkpointing = True
+            return True
+        grad_fn = getattr(self.model, "gradient_checkpointing_enable", None)
+        if callable(grad_fn):
+            try:
+                grad_fn(gradient_checkpointing_kwargs=ckpt_kwargs)
+            except TypeError:
+                grad_fn()
+            self._gradient_checkpointing = True
+            return True
+        return False
 
     # --- Unified prompt / SFT / rollout codec ---
 
@@ -678,6 +718,64 @@ class HFCausalLM(nn.Module):
             presents = getattr(outputs, "past_key_values", None)
             return logits, presents
         return logits
+
+    def forward_masked_logits(
+        self,
+        input_ids: Tensor,
+        mask: Tensor,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Compute `(num_masked_tokens, vocab_size)` logits only on `mask` positions.
+
+        For standard HF CausalLMs exposing `.model` + `.lm_head`, slices hidden
+        states *before* `lm_head` so full `(batch_size, seq_len, vocab_size)`
+        tensors are never materialized on large vocabularies (e.g. 248,320).
+        """
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must be a 2D tensor of shape (batch_size, seq_len)")
+        if input_ids.size(1) == 0:
+            raise ValueError("sequence_length must be greater than 0")
+        if mask.ndim != 2 or mask.shape != input_ids.shape:
+            raise ValueError(
+                f"mask shape {tuple(mask.shape)} must match input_ids shape {tuple(input_ids.shape)}"
+            )
+        if mask.dtype != torch.bool:
+            raise TypeError(f"mask must have dtype torch.bool, got {mask.dtype}")
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+
+        base_model = getattr(self.model, "model", None)
+        lm_head = getattr(self.model, "lm_head", None)
+        if (
+            isinstance(base_model, nn.Module)
+            and isinstance(lm_head, nn.Module)
+            and not hasattr(self.model, "logit_scale")
+        ):
+            call_kwargs: dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "use_cache": False,
+            }
+            if (
+                self._base_accepts_position_ids
+                and attention_mask is not None
+                and bool((attention_mask[:, 0] == 0).any().item())
+            ):
+                call_kwargs["position_ids"] = (
+                    attention_mask.long().cumsum(-1) - 1
+                ).clamp_min(0)
+            base_out = base_model(**call_kwargs)
+            hidden_states = (
+                base_out.last_hidden_state
+                if hasattr(base_out, "last_hidden_state")
+                else base_out[0]
+            )
+            masked_hidden = hidden_states[mask.to(device=hidden_states.device)]
+            return lm_head(masked_hidden)
+
+        full_logits = self.forward(input_ids, attention_mask=attention_mask, use_cache=False)
+        assert isinstance(full_logits, Tensor)
+        return full_logits[mask.to(device=full_logits.device)]
 
     @torch.no_grad()
     def generate(

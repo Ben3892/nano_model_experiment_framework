@@ -17,11 +17,18 @@ VALID_OBJECTIVES = frozenset({"reverse_kl", "forward_kl", "jsd"})
 VALID_TOKEN_MASKS = frozenset({"response_and_eos"})
 VALID_PLACEMENT_MODES = frozenset({"colocated_single_device", "split_devices"})
 VALID_AMP_MODES = frozenset({"none", "bf16", "fp16"})
+VALID_LR_SCHEDULES = frozenset({"constant", "cosine"})
 
 
 def _check_positive_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _check_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
     return value
 
 
@@ -251,6 +258,8 @@ class OPDConfig:
     batch_size: int = 4
     eval_batches: int = 2
     lr: float = 0.002
+    lr_schedule: str = "constant"
+    warmup_steps: int = 0
     weight_decay: float = 0.01
     grad_clip: float = 1.0
     seed: int = 42
@@ -259,6 +268,10 @@ class OPDConfig:
     placement_mode: str = "colocated_single_device"
     amp: str = "none"
     grad_accum_steps: int = 1
+    gradient_checkpointing: bool = False
+    loss_chunk_size: int = 256
+    replay_data: Optional[str] = None
+    replay_fraction: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.teacher, ModelEndpointConfig):
@@ -281,6 +294,11 @@ class OPDConfig:
         self.batch_size = _check_positive_int(self.batch_size, "batch_size")
         self.eval_batches = _check_positive_int(self.eval_batches, "eval_batches")
         self.lr = _check_finite_float(self.lr, "lr", min_value=0.0, strict_min=True)
+        if self.lr_schedule not in VALID_LR_SCHEDULES:
+            raise ValueError(
+                f"lr_schedule must be one of {sorted(VALID_LR_SCHEDULES)}, got {self.lr_schedule!r}"
+            )
+        self.warmup_steps = _check_non_negative_int(self.warmup_steps, "warmup_steps")
         self.weight_decay = _check_finite_float(
             self.weight_decay, "weight_decay", min_value=0.0
         )
@@ -303,6 +321,24 @@ class OPDConfig:
         self.grad_accum_steps = _check_positive_int(
             self.grad_accum_steps, "grad_accum_steps"
         )
+        if not isinstance(self.gradient_checkpointing, bool):
+            raise ValueError(
+                f"gradient_checkpointing must be a bool, got {self.gradient_checkpointing!r}"
+            )
+        self.loss_chunk_size = _check_positive_int(self.loss_chunk_size, "loss_chunk_size")
+        if self.replay_data is not None and (
+            not isinstance(self.replay_data, str) or not self.replay_data.strip()
+        ):
+            raise ValueError(
+                f"replay_data must be a non-empty string or None, got {self.replay_data!r}"
+            )
+        self.replay_fraction = _check_finite_float(
+            self.replay_fraction, "replay_fraction", min_value=0.0
+        )
+        if self.replay_fraction > 1.0:
+            raise ValueError(
+                f"replay_fraction must be in [0, 1], got {self.replay_fraction!r}"
+            )
 
     def contracts_dict(self) -> dict[str, Any]:
         """Return the five canonical OPD contract sections."""
@@ -328,11 +364,17 @@ class OPDConfig:
                 "batch_size": self.batch_size,
                 "eval_batches": self.eval_batches,
                 "lr": self.lr,
+                "lr_schedule": self.lr_schedule,
+                "warmup_steps": self.warmup_steps,
                 "weight_decay": self.weight_decay,
                 "grad_clip": self.grad_clip,
                 "seed": self.seed,
                 "amp": self.amp,
                 "grad_accum_steps": self.grad_accum_steps,
+                "gradient_checkpointing": self.gradient_checkpointing,
+                "loss_chunk_size": self.loss_chunk_size,
+                "replay_data": self.replay_data,
+                "replay_fraction": self.replay_fraction,
             },
         }
 
@@ -344,6 +386,7 @@ __all__ = [
     "VALID_TOKEN_MASKS",
     "VALID_PLACEMENT_MODES",
     "VALID_AMP_MODES",
+    "VALID_LR_SCHEDULES",
     "ModelEndpointConfig",
     "TrajectorySourceConfig",
     "TokenizerAlignmentConfig",

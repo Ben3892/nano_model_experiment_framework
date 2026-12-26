@@ -26,6 +26,82 @@ from .models.hf_model import (
 from .models.moe_model import MoEGPTConfig
 from .models.registry import build_model, list_architectures, load_model_from_checkpoint
 
+DEFAULT_LOSS_CHUNK_SIZE = 256
+
+
+class _ChunkedCrossEntropyFunction(torch.autograd.Function):
+    """Exact chunked FP32 cross-entropy forward & analytic backward on `(N, V)` logits."""
+
+    @staticmethod
+    def forward(ctx, logits, targets, chunk_size):
+        n_tokens = int(logits.size(0))
+        device = logits.device
+        compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        loss_sum = torch.zeros((), device=device, dtype=compute_dtype)
+
+        with torch.no_grad():
+            for start in range(0, n_tokens, chunk_size):
+                end = min(start + chunk_size, n_tokens)
+                l_chunk = logits[start:end].to(dtype=compute_dtype)
+                y_chunk = targets[start:end]
+                loss_sum = loss_sum + F.cross_entropy(l_chunk, y_chunk, reduction="sum")
+
+        ctx.save_for_backward(logits, targets)
+        ctx.chunk_size = int(chunk_size)
+        return loss_sum / float(n_tokens)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, targets = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+
+        n_tokens = int(logits.size(0))
+        device = logits.device
+        compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        chunk_size = int(ctx.chunk_size)
+        scale = grad_output.to(device=device, dtype=compute_dtype) / float(n_tokens)
+        grad_logits = torch.empty_like(logits)
+
+        with torch.no_grad():
+            for start in range(0, n_tokens, chunk_size):
+                end = min(start + chunk_size, n_tokens)
+                l_chunk = logits[start:end].to(dtype=compute_dtype)
+                y_chunk = targets[start:end]
+                probs = F.softmax(l_chunk, dim=-1)
+                row_idx = torch.arange(end - start, device=device)
+                probs[row_idx, y_chunk] -= 1.0
+                grad_logits[start:end] = (probs * scale).to(dtype=logits.dtype)
+
+        return grad_logits, None, None
+
+
+def chunked_cross_entropy(masked_logits, target_tokens, *, chunk_size=DEFAULT_LOSS_CHUNK_SIZE):
+    """Compute exact chunked mean cross-entropy on 2D `(N, V)` masked logits."""
+    if masked_logits.ndim != 2:
+        raise ValueError(
+            f"masked_logits must be 2D (N, V), got {tuple(masked_logits.shape)}"
+        )
+    if target_tokens.ndim != 1 or target_tokens.size(0) != masked_logits.size(0):
+        raise ValueError(
+            f"target_tokens shape {tuple(target_tokens.shape)} must match ({masked_logits.size(0)},)"
+        )
+    if target_tokens.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"target_tokens must have integer dtype, got {target_tokens.dtype}")
+    n_tokens = int(masked_logits.size(0))
+    if chunk_size is None:
+        effective_chunk = max(1, n_tokens)
+    elif isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size!r}")
+    else:
+        effective_chunk = int(chunk_size)
+    if n_tokens == 0:
+        return masked_logits.sum() * 0.0
+    targets = target_tokens.to(device=masked_logits.device, dtype=torch.long)
+    if bool((targets < 0).any()) or bool((targets >= masked_logits.size(-1)).any()):
+        raise ValueError("masked labels contain out-of-range or ignored token ids")
+    return _ChunkedCrossEntropyFunction.apply(masked_logits, targets, effective_chunk)
+
 _CUDA_INDEX_RE = re.compile(r"^cuda:([0-9]+)$")
 
 
@@ -217,6 +293,16 @@ def _state_to_cpu(obj):
     return obj
 
 
+def _build_adamw(params, *, lr, weight_decay, device):
+    param_list = list(params)
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay)
+
+
 def _autocast_context(device, amp):
     if amp == "none":
         return nullcontext()
@@ -247,14 +333,27 @@ def compute_batch_loss(logits, labels, reduction="token"):
         count = int(valid_mask.sum().item())
         if count == 0:
             return logits.sum() * 0.0, 0.0, 0
-        # Index valid positions before fp32 cast to keep large-vocab (e.g. 248K) SFT VRAM small.
-        total = F.cross_entropy(logits[valid_mask].float(), labels[valid_mask], reduction="sum")
-        return total / float(count), float(total.item()), count
+        # Index valid positions and use chunked FP32 CE to keep large-vocab (e.g. 248K) SFT VRAM small.
+        mean_loss = chunked_cross_entropy(logits[valid_mask], labels[valid_mask])
+        return mean_loss, float(mean_loss.detach().item()) * count, count
     if reduction == "sample":
         per_token = F.cross_entropy(logits.float().transpose(1, 2), labels, reduction="none")
         per_sample = per_token.sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1)
         return per_sample.mean(), per_sample.sum().item(), int(labels.size(0))
     raise ValueError(f"unsupported loss reduction: {reduction}")
+
+
+def _forward_and_compute_loss(model, inputs, labels, attention_mask=None, reduction="token"):
+    if is_hf_model(model) and reduction == "token" and callable(getattr(model, "forward_masked_logits", None)):
+        valid_mask = labels.ne(IGNORE)
+        count = int(valid_mask.sum().item())
+        masked_logits = model.forward_masked_logits(inputs, valid_mask, attention_mask=attention_mask)
+        if count == 0:
+            return masked_logits.sum() * 0.0, 0.0, 0
+        mean_loss = chunked_cross_entropy(masked_logits, labels[valid_mask])
+        return mean_loss, float(mean_loss.detach().item()) * count, count
+    logits = _forward_logits(model, inputs, attention_mask)
+    return compute_batch_loss(logits, labels, reduction)
 
 
 def validate_hf_rows(stage, rows, seq_len, batch_size, split, adapter):
@@ -459,6 +558,11 @@ def run_torch(args, rows, record, *, preloaded_model=None):
             model = build_model(arch, config)
 
     model = model.to(device)
+    gradient_checkpointing = bool(getattr(args, "gradient_checkpointing", False))
+    if gradient_checkpointing:
+        if not is_hf_model(model):
+            raise ValueError("--gradient-checkpointing is only supported for --arch hf")
+        model.enable_gradient_checkpointing(use_reentrant=False)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     # Keep the training RNG tied to the run seed for fresh / warmstart runs.
@@ -466,7 +570,7 @@ def run_torch(args, rows, record, *, preloaded_model=None):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    optimizer = _build_adamw(model.parameters(), lr=args.lr, weight_decay=0.01, device=device)
     end_step = start_step + args.steps
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
@@ -508,8 +612,8 @@ def run_torch(args, rows, record, *, preloaded_model=None):
             inputs, labels = batch[0].to(device), batch[1].to(device)
             attn_mask = batch[2].to(device) if len(batch) > 2 else None
             with _autocast_context(device, args.amp):
-                _, batch_sum, batch_denom = compute_batch_loss(
-                    _forward_logits(model, inputs, attn_mask), labels, args.loss_reduction,
+                _, batch_sum, batch_denom = _forward_and_compute_loss(
+                    model, inputs, labels, attn_mask, args.loss_reduction,
                 )
             total_loss += batch_sum
             total_denom += batch_denom
@@ -533,8 +637,9 @@ def run_torch(args, rows, record, *, preloaded_model=None):
             attn_mask = batch[2].to(device) if len(batch) > 2 else None
             supervised_tokens += labels.ne(IGNORE).sum().item()
             with _autocast_context(device, args.amp):
-                logits = _forward_logits(model, inputs, attn_mask)
-                micro_loss, _, _ = compute_batch_loss(logits, labels, args.loss_reduction)
+                micro_loss, _, _ = _forward_and_compute_loss(
+                    model, inputs, labels, attn_mask, args.loss_reduction
+                )
                 total_micro_loss = micro_loss
                 aux_loss = getattr(model, "last_aux_loss", None)
                 if aux_loss is not None:
@@ -661,6 +766,7 @@ def run_torch(args, rows, record, *, preloaded_model=None):
     if arch == "hf":
         result["hf_model"] = model.config.model_name_or_path
         result["hf_dtype"] = getattr(args, "hf_dtype", "auto")
+        result["gradient_checkpointing"] = gradient_checkpointing
     if peak_memory_mb is not None:
         result["peak_memory_mb"] = peak_memory_mb
     if last_aux_loss_val is not None:
@@ -702,6 +808,12 @@ def parse_args(argv=None):
         action="store_true",
         default=False,
         help="enable HF Hub kernels for --arch hf (disabled by default for Qwen3.5 stability)",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        default=False,
+        help="enable activation/gradient checkpointing for --arch hf to reduce GPU VRAM",
     )
     parser.add_argument("--num-experts", type=int, default=4)
     parser.add_argument("--top-k-experts", type=int, default=2)
@@ -797,8 +909,8 @@ def parse_args(argv=None):
             parser.error("--arch hf requires --hf-model, --init-from, or --resume-from")
         if args.hf_model and Path(args.hf_model).expanduser().exists():
             args.hf_model = str(Path(args.hf_model).expanduser().resolve())
-    elif args.hf_model or args.hf_dtype != "auto" or args.hf_use_kernels:
-        parser.error("--hf-model, --hf-dtype, and --hf-use-kernels require --arch hf")
+    elif args.hf_model or args.hf_dtype != "auto" or args.hf_use_kernels or args.gradient_checkpointing:
+        parser.error("--hf-model, --hf-dtype, --hf-use-kernels, and --gradient-checkpointing require --arch hf")
 
     for name, value in vars(args).items():
         if isinstance(value, Path):
