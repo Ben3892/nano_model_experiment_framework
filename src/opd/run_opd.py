@@ -29,6 +29,7 @@ from pathlib import Path
 import sys
 import time
 from typing import Any, Mapping, Optional, Sequence, Tuple
+import unicodedata
 
 import torch
 from torch import Tensor, nn
@@ -45,7 +46,9 @@ from src.experiment_data import (
     EOS,
     IGNORE,
     PAD,
+    SPECIAL_TOKENS,
     VOCAB_SIZE,
+    builtin_rows,
     load_rows,
     sft_example,
     sft_prompt_tokens,
@@ -69,6 +72,8 @@ from src.models.registry import (
 )
 from src.train import (
     _autocast_context,
+    _build_adamw,
+    build_lr_lambda,
     resolve_device,
     validate_device_spec,
     validate_hf_rows,
@@ -77,6 +82,7 @@ from src.train import (
 from .align import verify_tokenizer_alignment
 from .config import (
     VALID_AMP_MODES,
+    VALID_LR_SCHEDULES,
     VALID_OBJECTIVES,
     VALID_TRAJECTORY_MODES,
     DistillationLossConfig,
@@ -84,7 +90,7 @@ from .config import (
     OPDConfig,
     TrajectorySourceConfig,
 )
-from .losses import masked_distillation_loss
+from .losses import DEFAULT_LOSS_CHUNK_SIZE, chunked_cross_entropy, masked_distillation_loss
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -274,6 +280,85 @@ def _opd_forward(
     if return_aux_loss and isinstance(model, MoEGPT):
         return model(input_ids, return_aux_loss=True)
     return model(input_ids)
+
+
+def _opd_forward_masked(
+    model: nn.Module,
+    input_ids: Tensor,
+    mask: Tensor,
+    attention_mask: Optional[Tensor] = None,
+) -> Tensor:
+    """Compute `(num_masked_tokens, vocab)` logits directly without full-seq lm_head for HF."""
+    if is_hf_model(model) and callable(getattr(model, "forward_masked_logits", None)):
+        return model.forward_masked_logits(input_ids, mask, attention_mask=attention_mask)
+    full_logits = _opd_forward(model, input_ids, attention_mask)
+    return full_logits[mask]
+
+
+def _load_opd_train_rows(
+    path: Optional[Path], *, require_response: bool
+) -> list[dict[str, str]]:
+    """Load OPD training rows; accepts prompt-only JSONL when `require_response=False`."""
+    if path is None:
+        return builtin_rows("sft", "train")
+    if require_response:
+        return load_rows("sft", "train", path)
+
+    rows: list[dict[str, str]] = []
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path}:{number}: invalid JSON") from error
+        if not isinstance(row, dict) or not isinstance(row.get("prompt"), str) or not row["prompt"].strip():
+            raise ValueError(f"{path}:{number}: expected a non-empty prompt string")
+        entry: dict[str, str] = {"prompt": row["prompt"]}
+        if isinstance(row.get("response"), str) and row["response"].strip():
+            entry["response"] = row["response"]
+        rows.append(entry)
+    return rows
+
+
+def _validate_opd_prompt_rows(
+    rows: Sequence[Mapping[str, str]],
+    seq_len: int,
+    batch_size: int,
+    split: str,
+    *,
+    hf_adapter: Optional[HFCausalLM] = None,
+) -> None:
+    if len(rows) < batch_size:
+        raise ValueError(f"{split} needs at least {batch_size} prompt rows")
+    if hf_adapter is not None:
+        if seq_len > hf_adapter.config.max_seq_len:
+            raise ValueError(
+                f"seq_len ({seq_len}) exceeds HF model max_seq_len ({hf_adapter.config.max_seq_len})"
+            )
+        for number, row in enumerate(rows, 1):
+            prefix = hf_adapter.encode_prompt(row["prompt"])
+            if not prefix:
+                raise ValueError(f"{split} row {number}: prompt encoded to zero tokens")
+            if len(prefix) > seq_len:
+                raise ValueError(
+                    f"{split} row {number}: prompt length {len(prefix)} leaves no room "
+                    f"for response within seq_len={seq_len}"
+                )
+        return
+
+    for number, row in enumerate(rows, 1):
+        prompt = unicodedata.normalize("NFC", row["prompt"])
+        if any(token in prompt for token in SPECIAL_TOKENS):
+            raise ValueError(
+                f"{split} row {number}: prompt cannot contain reserved tokenizer tokens"
+            )
+        prefix = sft_prompt_tokens(prompt)
+        if not prefix or len(prefix) > seq_len:
+            raise ValueError(
+                f"{split} row {number}: prompt length {len(prefix)} leaves no room "
+                f"for response within seq_len={seq_len}"
+            )
 
 
 @torch.no_grad()
@@ -627,6 +712,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help="enable HF Hub kernels for HF models (disabled by default for Qwen3.5 stability)",
     )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        default=False,
+        help="enable activation/gradient checkpointing on trainable HF student to reduce GPU VRAM",
+    )
+    parser.add_argument(
+        "--loss-chunk-size",
+        type=int,
+        default=DEFAULT_LOSS_CHUNK_SIZE,
+        help="masked token chunk size for low-VRAM FP32 KL/JSD distillation loss",
+    )
 
     # Student architecture options (used when --student-checkpoint is omitted).
     parser.add_argument(
@@ -677,11 +774,35 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--eval-batches", type=int, default=2)
     parser.add_argument("--lr", type=float, default=0.002)
+    parser.add_argument(
+        "--lr-schedule",
+        choices=sorted(VALID_LR_SCHEDULES),
+        default="constant",
+        help="learning rate schedule (constant or cosine)",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=0,
+        help="linear LR warmup steps before constant/cosine schedule",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--train-data", type=Path)
     parser.add_argument("--valid-data", type=Path)
+    parser.add_argument(
+        "--replay-data",
+        type=Path,
+        default=None,
+        help="optional gold-labeled SFT JSONL pool for anti-drift replay mixing during OPD",
+    )
+    parser.add_argument(
+        "--replay-fraction",
+        type=float,
+        default=0.0,
+        help="fraction of trajectory prompts drawn from --replay-data in [0, 1]",
+    )
 
     args = parser.parse_args(argv)
 
@@ -694,9 +815,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "max_new_tokens",
         "grad_accum_steps",
         "num_threads",
+        "loss_chunk_size",
     ):
         if getattr(args, key) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be non-negative")
+    if not math.isfinite(args.replay_fraction) or not (0.0 <= args.replay_fraction <= 1.0):
+        parser.error("--replay-fraction must be finite and in [0, 1]")
+    if args.replay_fraction > 0.0 and args.replay_data is None:
+        parser.error("--replay-fraction > 0 requires --replay-data")
+    if args.replay_data is not None and args.sft_alpha == 0.0 and args.replay_fraction == 0.0:
+        parser.error("--replay-data requires --sft-alpha > 0 or --replay-fraction > 0")
     if args.rollout_seed is None:
         args.rollout_seed = args.seed
     elif args.rollout_seed < 1:
@@ -717,6 +847,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             setattr(args, name, value.expanduser().resolve())
     if args.train_data and args.train_data == args.valid_data:
         parser.error("train and validation must use different input files")
+    if args.replay_data and args.valid_data and args.replay_data == args.valid_data:
+        parser.error("replay and validation must use different input files")
     return args
 
 
@@ -829,6 +961,28 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     )
     requested_amp = getattr(args, "amp", "none")
     grad_accum_steps = getattr(args, "grad_accum_steps", 1)
+    lr_schedule = getattr(args, "lr_schedule", "constant")
+    warmup_steps = int(getattr(args, "warmup_steps", 0))
+    gradient_checkpointing = bool(getattr(args, "gradient_checkpointing", False))
+    loss_chunk_size = int(getattr(args, "loss_chunk_size", DEFAULT_LOSS_CHUNK_SIZE))
+    replay_data_path: Optional[Path] = getattr(args, "replay_data", None)
+    replay_fraction = float(getattr(args, "replay_fraction", 0.0))
+
+    if lr_schedule not in VALID_LR_SCHEDULES:
+        raise ValueError(
+            f"lr_schedule must be one of {sorted(VALID_LR_SCHEDULES)}, got {lr_schedule!r}"
+        )
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be non-negative, got {warmup_steps!r}")
+    if loss_chunk_size < 1:
+        raise ValueError(f"loss_chunk_size must be positive, got {loss_chunk_size!r}")
+    if not math.isfinite(replay_fraction) or not (0.0 <= replay_fraction <= 1.0):
+        raise ValueError(f"replay_fraction must be finite and in [0, 1], got {replay_fraction!r}")
+    if replay_fraction > 0.0 and replay_data_path is None:
+        raise ValueError("replay_fraction > 0 requires --replay-data")
+    if replay_data_path is not None and loss_cfg.sft_alpha == 0.0 and replay_fraction == 0.0:
+        raise ValueError("--replay-data requires --sft-alpha > 0 or --replay-fraction > 0")
+
     student_amp = _effective_amp_for_device(student_device, requested_amp, allow_cpu_downgrade=False)
     teacher_amp = _effective_amp_for_device(
         teacher_device,
@@ -848,10 +1002,17 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     ):
         raise ValueError(f"missing student checkpoint: {args.student_checkpoint}")
 
+    require_train_response = loss_cfg.sft_alpha > 0.0 and replay_data_path is None
     rows = {
-        split: load_rows("sft", split, path)
-        for split, path in (("train", args.train_data), ("valid", args.valid_data))
+        "train": _load_opd_train_rows(args.train_data, require_response=require_train_response),
+        "valid": load_rows("sft", "valid", args.valid_data),
     }
+    prompt_only_train_data = any("response" not in row for row in rows["train"])
+    replay_rows: Optional[list[dict[str, str]]] = (
+        load_rows("sft", "replay", replay_data_path)
+        if replay_data_path is not None
+        else None
+    )
 
     hf_dtype = getattr(args, "hf_dtype", "auto")
     teacher_dtype = getattr(args, "teacher_dtype", None) or hf_dtype
@@ -913,16 +1074,40 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         teacher, student, expected_vocab, args.seq_len
     )
 
-    # Validate SFT splits against the active tokenizer (HF or byte-token).
+    if gradient_checkpointing:
+        if not is_hf_model(student):
+            raise ValueError(
+                "--gradient-checkpointing is only supported for HuggingFace CausalLM students"
+            )
+        assert isinstance(student, HFCausalLM)
+        student.enable_gradient_checkpointing(use_reentrant=False)
+
+    # Validate data splits against the active tokenizer (HF or byte-token).
     if use_hf:
         assert isinstance(student, HFCausalLM)
-        for split, data in rows.items():
-            validate_hf_rows("sft", data, args.seq_len, args.batch_size, split, student)
+        validate_hf_rows("sft", rows["valid"], args.seq_len, args.batch_size, "valid", student)
+        if require_train_response:
+            validate_hf_rows("sft", rows["train"], args.seq_len, args.batch_size, "train", student)
+        else:
+            _validate_opd_prompt_rows(
+                rows["train"], args.seq_len, args.batch_size, "train", hf_adapter=student
+            )
+        if replay_rows is not None:
+            validate_hf_rows(
+                "sft", replay_rows, args.seq_len, args.batch_size, "replay", student
+            )
         hf_adapter: Optional[HFCausalLM] = student
         pad_id = student.pad_token_id
     else:
-        for split, data in rows.items():
-            validate_rows("sft", data, args.seq_len, args.batch_size, split)
+        validate_rows("sft", rows["valid"], args.seq_len, args.batch_size, "valid")
+        if require_train_response:
+            validate_rows("sft", rows["train"], args.seq_len, args.batch_size, "train")
+        else:
+            _validate_opd_prompt_rows(
+                rows["train"], args.seq_len, args.batch_size, "train", hf_adapter=None
+            )
+        if replay_rows is not None:
+            validate_rows("sft", replay_rows, args.seq_len, args.batch_size, "replay")
         hf_adapter = None
         pad_id = PAD
 
@@ -957,6 +1142,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         batch_size=args.batch_size,
         eval_batches=args.eval_batches,
         lr=args.lr,
+        lr_schedule=lr_schedule,
+        warmup_steps=warmup_steps,
         weight_decay=args.weight_decay,
         grad_clip=args.grad_clip,
         seed=args.seed,
@@ -965,6 +1152,10 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         placement_mode=placement_mode,
         amp=requested_amp,
         grad_accum_steps=grad_accum_steps,
+        gradient_checkpointing=gradient_checkpointing,
+        loss_chunk_size=loss_chunk_size,
+        replay_data=str(replay_data_path) if replay_data_path is not None else None,
+        replay_fraction=replay_fraction,
     )
 
     # All pre-flight checks succeeded; now create the output directory and persist config.
@@ -974,8 +1165,15 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     if student_device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
-    optimizer = torch.optim.AdamW(
-        student.parameters(), lr=args.lr, weight_decay=args.weight_decay
+    optimizer = _build_adamw(
+        student.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        device=student_device,
+    )
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=build_lr_lambda(lr_schedule, warmup_steps, args.steps),
     )
     use_scaler = student_amp == "fp16" and student_device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
@@ -1002,19 +1200,17 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             attn_t = attn.to(teacher_device)
             mask_t = mask.to(teacher_device)
             with _autocast_context(teacher_device, teacher_amp):
-                t_logits_full = _opd_forward(teacher, inputs_t, attn_t)
-            t_masked = t_logits_full[mask_t].detach().to(student_device)
-            del t_logits_full, inputs_t, attn_t, mask_t
+                t_masked = _opd_forward_masked(teacher, inputs_t, mask_t, attn_t)
+            t_masked = t_masked.detach().to(student_device)
+            del inputs_t, attn_t, mask_t
 
-            # 2) Student forward on student_device, compute masked distillation loss.
+            # 2) Student forward on student_device, compute chunked masked distillation loss.
             inputs_s = inputs.to(student_device)
             attn_s = attn.to(student_device)
             mask_s = mask.to(student_device)
             labels_s = labels.to(student_device)
             with _autocast_context(student_device, student_amp):
-                s_logits_full = _opd_forward(student, inputs_s, attn_s)
-            s_masked = s_logits_full[mask_s]
-            del s_logits_full
+                s_masked = _opd_forward_masked(student, inputs_s, mask_s, attn_s)
 
             _, stats = masked_distillation_loss(
                 s_masked,
@@ -1023,7 +1219,9 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                 temperature=loss_cfg.temperature,
                 target_tokens=labels_s[mask_s],
                 sft_alpha=0.0,
+                chunk_size=loss_chunk_size,
             )
+            del s_masked, t_masked
             n_tok = stats["supervised_tokens"]
             total_ce += stats["student_nll"] * n_tok
             total_teacher_ce += stats["teacher_nll"] * n_tok
@@ -1052,8 +1250,10 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
 
         train_rows = rows["train"]
         student.train()
+        total_replay_trajectories = 0
         for step in range(1, args.steps + 1):
             optimizer.zero_grad(set_to_none=True)
+            step_lr = float(optimizer.param_groups[0]["lr"])
             step_total_loss = 0.0
             step_kl_loss = 0.0
             step_sft_loss = 0.0
@@ -1063,84 +1263,103 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             step_supervised_tokens = 0
             step_student_traj = 0
             step_teacher_traj = 0
+            step_replay_traj = 0
 
+            # Sample all prompts for this optimizer step upfront so KV-cached rollouts
+            # can run across the full effective batch while forward/backward stays chunked
+            # by micro-batch (`args.batch_size`) for minimal activation VRAM.
+            step_rows: list[dict[str, str]] = []
             for _ in range(grad_accum_steps):
-                batch_indices = torch.randint(
-                    len(train_rows), (args.batch_size,), generator=data_gen
-                ).tolist()
-                batch_rows = [train_rows[i] for i in batch_indices]
-
-                # 1) Collect trajectories on the respective generating model's device (with KV Cache).
-                rollout_bs = getattr(args, "rollout_batch_size", None)
-                rollout_left_pad = not getattr(args, "no_rollout_left_pad", False)
-                if trajectory_cfg.mode == "student_on_policy":
-                    trajectories = _sample_responses_for_rows(
-                        student,
-                        batch_rows,
-                        seq_len=args.seq_len,
-                        max_new_tokens=trajectory_cfg.max_new_tokens,
-                        temperature=trajectory_cfg.temperature,
-                        top_k=trajectory_cfg.top_k,
-                        generator=rollout_gen,
-                        amp=student_amp,
-                        rollout_batch_size=rollout_bs,
-                        allow_left_pad=rollout_left_pad,
-                    )
-                    n_student_traj = len(batch_rows)
-                    n_teacher_traj = 0
-                elif trajectory_cfg.mode == "teacher_off_policy":
-                    trajectories = _sample_responses_for_rows(
-                        teacher,
-                        batch_rows,
-                        seq_len=args.seq_len,
-                        max_new_tokens=trajectory_cfg.max_new_tokens,
-                        temperature=trajectory_cfg.temperature,
-                        top_k=trajectory_cfg.top_k,
-                        generator=rollout_gen,
-                        amp=teacher_amp,
-                        rollout_batch_size=rollout_bs,
-                        allow_left_pad=rollout_left_pad,
-                    )
-                    n_student_traj = 0
-                    n_teacher_traj = len(batch_rows)
+                if replay_rows is not None and replay_fraction > 0.0:
+                    draws = torch.rand((args.batch_size,), generator=data_gen).tolist()
+                    for draw in draws:
+                        if draw < replay_fraction:
+                            ridx = int(torch.randint(len(replay_rows), (1,), generator=data_gen).item())
+                            step_rows.append(replay_rows[ridx])
+                            step_replay_traj += 1
+                        else:
+                            tidx = int(torch.randint(len(train_rows), (1,), generator=data_gen).item())
+                            step_rows.append(train_rows[tidx])
                 else:
-                    n_student_traj, n_teacher_traj = _choose_mixed_split(
-                        len(batch_rows), float(trajectory_cfg.student_ratio), rollout_gen
-                    )
-                    trajectories = []
-                    if n_student_traj > 0:
-                        trajectories.extend(
-                            _sample_responses_for_rows(
-                                student,
-                                batch_rows[:n_student_traj],
-                                seq_len=args.seq_len,
-                                max_new_tokens=trajectory_cfg.max_new_tokens,
-                                temperature=trajectory_cfg.temperature,
-                                top_k=trajectory_cfg.top_k,
-                                generator=rollout_gen,
-                                amp=student_amp,
-                                rollout_batch_size=rollout_bs,
-                                allow_left_pad=rollout_left_pad,
-                            )
-                        )
-                    if n_teacher_traj > 0:
-                        trajectories.extend(
-                            _sample_responses_for_rows(
-                                teacher,
-                                batch_rows[n_student_traj:],
-                                seq_len=args.seq_len,
-                                max_new_tokens=trajectory_cfg.max_new_tokens,
-                                temperature=trajectory_cfg.temperature,
-                                top_k=trajectory_cfg.top_k,
-                                generator=rollout_gen,
-                                amp=teacher_amp,
-                                rollout_batch_size=rollout_bs,
-                                allow_left_pad=rollout_left_pad,
-                            )
-                        )
+                    batch_indices = torch.randint(
+                        len(train_rows), (args.batch_size,), generator=data_gen
+                    ).tolist()
+                    step_rows.extend(train_rows[i] for i in batch_indices)
 
-                step_student_traj += n_student_traj
-                step_teacher_traj += n_teacher_traj
+            # 1) Collect on-policy/off-policy/mixed trajectories on the generating model's device.
+            rollout_bs = getattr(args, "rollout_batch_size", None)
+            rollout_left_pad = not getattr(args, "no_rollout_left_pad", False)
+            if trajectory_cfg.mode == "student_on_policy":
+                step_trajectories = _sample_responses_for_rows(
+                    student,
+                    step_rows,
+                    seq_len=args.seq_len,
+                    max_new_tokens=trajectory_cfg.max_new_tokens,
+                    temperature=trajectory_cfg.temperature,
+                    top_k=trajectory_cfg.top_k,
+                    generator=rollout_gen,
+                    amp=student_amp,
+                    rollout_batch_size=rollout_bs,
+                    allow_left_pad=rollout_left_pad,
+                )
+                step_student_traj = len(step_rows)
+                step_teacher_traj = 0
+            elif trajectory_cfg.mode == "teacher_off_policy":
+                step_trajectories = _sample_responses_for_rows(
+                    teacher,
+                    step_rows,
+                    seq_len=args.seq_len,
+                    max_new_tokens=trajectory_cfg.max_new_tokens,
+                    temperature=trajectory_cfg.temperature,
+                    top_k=trajectory_cfg.top_k,
+                    generator=rollout_gen,
+                    amp=teacher_amp,
+                    rollout_batch_size=rollout_bs,
+                    allow_left_pad=rollout_left_pad,
+                )
+                step_student_traj = 0
+                step_teacher_traj = len(step_rows)
+            else:
+                step_student_traj, step_teacher_traj = _choose_mixed_split(
+                    len(step_rows), float(trajectory_cfg.student_ratio), rollout_gen
+                )
+                step_trajectories = []
+                if step_student_traj > 0:
+                    step_trajectories.extend(
+                        _sample_responses_for_rows(
+                            student,
+                            step_rows[:step_student_traj],
+                            seq_len=args.seq_len,
+                            max_new_tokens=trajectory_cfg.max_new_tokens,
+                            temperature=trajectory_cfg.temperature,
+                            top_k=trajectory_cfg.top_k,
+                            generator=rollout_gen,
+                            amp=student_amp,
+                            rollout_batch_size=rollout_bs,
+                            allow_left_pad=rollout_left_pad,
+                        )
+                    )
+                if step_teacher_traj > 0:
+                    step_trajectories.extend(
+                        _sample_responses_for_rows(
+                            teacher,
+                            step_rows[step_student_traj:],
+                            seq_len=args.seq_len,
+                            max_new_tokens=trajectory_cfg.max_new_tokens,
+                            temperature=trajectory_cfg.temperature,
+                            top_k=trajectory_cfg.top_k,
+                            generator=rollout_gen,
+                            amp=teacher_amp,
+                            rollout_batch_size=rollout_bs,
+                            allow_left_pad=rollout_left_pad,
+                        )
+                    )
+
+            for mb_idx in range(grad_accum_steps):
+                mb_start = mb_idx * args.batch_size
+                mb_end = mb_start + args.batch_size
+                batch_rows = step_rows[mb_start:mb_end]
+                trajectories = step_trajectories[mb_start:mb_end]
 
                 traj_inputs, traj_labels, traj_mask, traj_attn = (
                     _pack_trajectories_with_attention_mask(
@@ -1148,18 +1367,18 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 )
 
-                # 2) Route token IDs to teacher_device, compute frozen teacher logits,
-                #    slice to masked response+EOS tokens, and route to student_device.
+                # 2) Route token IDs to teacher_device, compute masked frozen teacher logits
+                #    without instantiating full (B, T, V), and route to student_device.
                 with torch.no_grad():
                     t_inputs = traj_inputs.to(teacher_device)
                     t_attn = traj_attn.to(teacher_device)
                     t_mask = traj_mask.to(teacher_device)
                     with _autocast_context(teacher_device, teacher_amp):
-                        t_logits_full = _opd_forward(teacher, t_inputs, t_attn)
-                    t_masked = t_logits_full[t_mask].detach().to(student_device)
-                    del t_logits_full, t_inputs, t_attn, t_mask
+                        t_masked = _opd_forward_masked(teacher, t_inputs, t_mask, t_attn)
+                    t_masked = t_masked.detach().to(student_device)
+                    del t_inputs, t_attn, t_mask
 
-                # 3) Student forward + masked KL/JSD distillation loss on student_device.
+                # 3) Student forward + chunked masked KL/JSD distillation loss on student_device.
                 s_inputs = traj_inputs.to(student_device)
                 s_attn = traj_attn.to(student_device)
                 s_mask = traj_mask.to(student_device)
@@ -1170,55 +1389,80 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                         s_logits_full, aux_loss = _opd_forward(
                             student, s_inputs, s_attn, return_aux_loss=True
                         )
+                        s_masked = s_logits_full[s_mask]
+                        del s_logits_full
                     else:
-                        s_logits_full = _opd_forward(student, s_inputs, s_attn)
+                        s_masked = _opd_forward_masked(student, s_inputs, s_mask, s_attn)
                         aux_loss = None
-                    s_masked = s_logits_full[s_mask]
-                    del s_logits_full
 
-                    loss_tensor, stats = masked_distillation_loss(
+                    kl_loss_tensor, stats = masked_distillation_loss(
                         s_masked,
                         t_masked,
                         objective=loss_cfg.objective,
                         temperature=loss_cfg.temperature,
                         target_tokens=s_labels[s_mask],
                         sft_alpha=0.0,
+                        chunk_size=loss_chunk_size,
                     )
+                    del s_masked, t_masked
 
-                    # When sft_alpha > 0, mix ground-truth SFT supervision for the same batch rows.
-                    if loss_cfg.sft_alpha > 0.0:
-                        sft_inputs, sft_labels, sft_mask, sft_attn = _pack_sft_batch(
-                            batch_rows, args.seq_len, hf_adapter=hf_adapter
-                        )
-                        sft_logits = _opd_forward(
-                            student,
-                            sft_inputs.to(student_device),
-                            sft_attn.to(student_device),
-                        )
-                        sft_mask_s = sft_mask.to(student_device)
-                        sft_labels_s = sft_labels.to(student_device)
-                        sft_ce = F.cross_entropy(
-                            sft_logits[sft_mask_s].float(),
-                            sft_labels_s[sft_mask_s],
-                            reduction="mean",
-                        )
-                        loss_tensor = loss_tensor + loss_cfg.sft_alpha * sft_ce
-                        stats["sft_loss"] = float(sft_ce.detach().item())
-                        stats["total_loss"] = float(loss_tensor.detach().item())
-
+                    kl_branch_loss = kl_loss_tensor
                     if aux_loss is not None and student.config.aux_loss_coef > 0.0:
                         aux_loss_val = float(aux_loss.detach().item())
-                        loss_tensor = loss_tensor + student.config.aux_loss_coef * aux_loss
-                        stats["total_loss"] = float(loss_tensor.detach().item())
+                        kl_branch_loss = kl_branch_loss + student.config.aux_loss_coef * aux_loss
+                        stats["total_loss"] = float(kl_branch_loss.detach().item())
 
-                if not torch.isfinite(loss_tensor):
+                if not torch.isfinite(kl_branch_loss):
                     raise RuntimeError(f"non-finite OPD loss at step {step}")
 
-                scaled_loss = loss_tensor / float(grad_accum_steps)
+                scaled_kl = kl_branch_loss / float(grad_accum_steps)
                 if scaler is not None:
-                    scaler.scale(scaled_loss).backward()
+                    scaler.scale(scaled_kl).backward()
                 else:
-                    scaled_loss.backward()
+                    scaled_kl.backward()
+                del kl_branch_loss, kl_loss_tensor, scaled_kl, s_inputs, s_attn, s_mask, s_labels
+
+                # 4) Optional gold SFT anchor (from --replay-data if provided, else batch_rows).
+                #    Backward separately so KL & SFT activation graphs never coexist in VRAM.
+                if loss_cfg.sft_alpha > 0.0:
+                    if replay_rows is not None:
+                        sft_indices = torch.randint(
+                            len(replay_rows), (args.batch_size,), generator=data_gen
+                        ).tolist()
+                        sft_batch_rows = [replay_rows[i] for i in sft_indices]
+                    else:
+                        sft_batch_rows = batch_rows
+                    sft_inputs, sft_labels, sft_mask, sft_attn = _pack_sft_batch(
+                        sft_batch_rows, args.seq_len, hf_adapter=hf_adapter
+                    )
+                    sft_inputs_s = sft_inputs.to(student_device)
+                    sft_attn_s = sft_attn.to(student_device)
+                    sft_mask_s = sft_mask.to(student_device)
+                    sft_labels_s = sft_labels.to(student_device)
+                    with _autocast_context(student_device, student_amp):
+                        sft_masked_logits = _opd_forward_masked(
+                            student, sft_inputs_s, sft_mask_s, sft_attn_s
+                        )
+                        sft_ce = chunked_cross_entropy(
+                            sft_masked_logits,
+                            sft_labels_s[sft_mask_s],
+                            chunk_size=loss_chunk_size,
+                        )
+                        del sft_masked_logits
+                        sft_branch = loss_cfg.sft_alpha * sft_ce
+
+                    if not torch.isfinite(sft_branch):
+                        raise RuntimeError(f"non-finite OPD SFT anchor loss at step {step}")
+
+                    scaled_sft = sft_branch / float(grad_accum_steps)
+                    if scaler is not None:
+                        scaler.scale(scaled_sft).backward()
+                    else:
+                        scaled_sft.backward()
+                    sft_ce_val = float(sft_ce.detach().item())
+                    stats["sft_loss"] = sft_ce_val
+                    stats["total_loss"] = float(stats["total_loss"]) + loss_cfg.sft_alpha * sft_ce_val
+                    del sft_branch, sft_ce, scaled_sft, sft_inputs_s, sft_attn_s, sft_mask_s, sft_labels_s
 
                 step_total_loss += float(stats["total_loss"])
                 step_kl_loss += float(stats["kl_loss"])
@@ -1238,6 +1482,7 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                 scaler.update()
             else:
                 optimizer.step()
+            scheduler.step()
 
             inv_acc = 1.0 / float(grad_accum_steps)
             avg_stats = {
@@ -1252,12 +1497,14 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             total_supervised_tokens += step_supervised_tokens
             total_student_trajectories += step_student_traj
             total_teacher_trajectories += step_teacher_traj
+            total_replay_trajectories += step_replay_traj
             train_kl_history.append(avg_stats["kl_loss"])
             last_train_stats = dict(avg_stats)
             write_metric(
                 {
                     "step": step,
                     "split": "train",
+                    "lr": step_lr,
                     "loss": avg_stats["total_loss"],
                     "kl_loss": avg_stats["kl_loss"],
                     "sft_loss": avg_stats["sft_loss"],
@@ -1267,6 +1514,7 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                     "supervised_tokens": avg_stats["supervised_tokens"],
                     "student_trajectories": step_student_traj,
                     "teacher_trajectories": step_teacher_traj,
+                    "replay_trajectories": step_replay_traj,
                 }
             )
 
@@ -1363,11 +1611,19 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         "teacher_weights_unchanged": True,
         "student_trajectories": total_student_trajectories,
         "teacher_trajectories": total_teacher_trajectories,
+        "replay_trajectories": total_replay_trajectories,
+        "prompt_only_train_data": prompt_only_train_data,
+        "replay_data": str(replay_data_path) if replay_data_path is not None else None,
+        "replay_fraction": replay_fraction,
         "student_device": str(student_device),
         "teacher_device": str(teacher_device),
         "placement_mode": placement_mode,
         "amp": requested_amp,
         "grad_accum_steps": grad_accum_steps,
+        "lr_schedule": lr_schedule,
+        "warmup_steps": warmup_steps,
+        "gradient_checkpointing": gradient_checkpointing,
+        "loss_chunk_size": loss_chunk_size,
     }
     if peak_memory_mb is not None:
         extra_fields["peak_memory_mb"] = peak_memory_mb
@@ -1407,6 +1663,10 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         "placement_mode": placement_mode,
         "amp": requested_amp,
         "grad_accum_steps": grad_accum_steps,
+        "lr_schedule": lr_schedule,
+        "warmup_steps": warmup_steps,
+        "gradient_checkpointing": gradient_checkpointing,
+        "loss_chunk_size": loss_chunk_size,
     }
     if peak_memory_mb is not None:
         summary_payload["peak_memory_mb"] = peak_memory_mb

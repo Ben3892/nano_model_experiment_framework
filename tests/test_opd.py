@@ -18,7 +18,13 @@ from src.models.dense_model import DenseGPT, DenseGPTConfig
 from src.models.moe_model import MoEGPT, MoEGPTConfig
 from src.models.registry import load_model_from_checkpoint, serialize_model_checkpoint
 from src.opd.align import compute_vocab_sha256, verify_tokenizer_alignment
-from src.opd.losses import distillation_loss
+from src.opd.losses import (
+    _ChunkedCrossEntropyFunction,
+    _ChunkedKLDivFunction,
+    chunked_cross_entropy,
+    distillation_loss,
+    masked_distillation_loss,
+)
 from src.opd.run_opd import (
     _pack_trajectories,
     main,
@@ -183,6 +189,97 @@ class OPDLossesAndAlignmentTest(unittest.TestCase):
         # sft_alpha > 0 without labels is still rejected.
         with self.assertRaises(ValueError):
             distillation_loss(student_logits, teacher_logits, mask, sft_alpha=0.5, labels=None)
+
+    def test_chunked_distillation_loss_matches_full_autograd_and_gradcheck(self) -> None:
+        torch.manual_seed(17)
+        s_base = torch.randn(11, 23, dtype=torch.float32)
+        t_base = torch.randn(11, 23, dtype=torch.float32)
+        targets = torch.randint(0, 23, (11,), dtype=torch.long)
+
+        def _ref_loss(s: torch.Tensor, t: torch.Tensor, objective: str, temp: float, y: torch.Tensor | None, alpha: float):
+            inv_t = 1.0 / temp
+            log_ps = F.log_softmax(s * inv_t, dim=-1)
+            log_pt = F.log_softmax(t.detach() * inv_t, dim=-1)
+            ps = log_ps.exp()
+            pt = log_pt.exp()
+            if objective == "reverse_kl":
+                div = (ps * (log_ps - log_pt)).sum(dim=-1)
+            elif objective == "forward_kl":
+                div = (pt * (log_pt - log_ps)).sum(dim=-1)
+            else:
+                log_m = torch.logaddexp(log_ps, log_pt) - torch.log(torch.tensor(2.0))
+                div = 0.5 * ((ps * (log_ps - log_m)).sum(dim=-1) + (pt * (log_pt - log_m)).sum(dim=-1))
+            kl = div.mean() * (temp ** 2)
+            if alpha > 0.0 and y is not None:
+                return kl + alpha * F.cross_entropy(s, y, reduction="mean")
+            return kl
+
+        for objective in ("reverse_kl", "forward_kl", "jsd"):
+            for temp in (1.0, 1.7):
+                for alpha, use_y in ((0.0, False), (0.0, True), (0.35, True)):
+                    y = targets if use_y else None
+                    s_ref = s_base.clone().requires_grad_(True)
+                    ref = _ref_loss(s_ref, t_base, objective, temp, y, alpha)
+                    ref.backward()
+                    assert s_ref.grad is not None
+
+                    for chunk_size in (1, 3, 7, None):
+                        s_chk = s_base.clone().requires_grad_(True)
+                        t_chk = t_base.clone().requires_grad_(True)
+                        loss, stats = masked_distillation_loss(
+                            s_chk,
+                            t_chk,
+                            objective=objective,
+                            temperature=temp,
+                            target_tokens=y,
+                            sft_alpha=alpha,
+                            chunk_size=chunk_size,
+                        )
+                        loss.backward()
+                        self.assertIsNone(t_chk.grad)
+                        assert s_chk.grad is not None
+                        self.assertAlmostEqual(loss.item(), ref.item(), places=5)
+                        self.assertTrue(
+                            torch.allclose(s_chk.grad, s_ref.grad, atol=1e-5, rtol=1e-4),
+                            f"grad mismatch obj={objective} T={temp} alpha={alpha} chunk={chunk_size}",
+                        )
+                        self.assertEqual(stats["supervised_tokens"], 11)
+
+        # Verify analytic gradients via finite-difference gradcheck in float64.
+        torch.manual_seed(29)
+        s64 = torch.randn(5, 7, dtype=torch.float64, requires_grad=True)
+        t64 = torch.randn(5, 7, dtype=torch.float64)
+        y64 = torch.randint(0, 7, (5,), dtype=torch.long)
+        for objective in ("reverse_kl", "forward_kl", "jsd"):
+            self.assertTrue(
+                torch.autograd.gradcheck(
+                    lambda x: _ChunkedKLDivFunction.apply(x, t64, objective, 1.3, 2),
+                    (s64,),
+                    eps=1e-6,
+                    atol=1e-5,
+                )
+            )
+        self.assertTrue(
+            torch.autograd.gradcheck(
+                lambda x: _ChunkedCrossEntropyFunction.apply(x, y64, 2),
+                (s64,),
+                eps=1e-6,
+                atol=1e-5,
+            )
+        )
+
+        # Verify bf16 logits compute finite loss & bf16 gradients cleanly.
+        s_bf16 = s_base.to(torch.bfloat16).requires_grad_(True)
+        t_bf16 = t_base.to(torch.bfloat16)
+        loss_bf16, _ = masked_distillation_loss(
+            s_bf16, t_bf16, objective="reverse_kl", temperature=1.0, target_tokens=targets, sft_alpha=0.1, chunk_size=4
+        )
+        loss_bf16.backward()
+        assert s_bf16.grad is not None
+        self.assertEqual(s_bf16.grad.dtype, torch.bfloat16)
+        self.assertTrue(torch.isfinite(s_bf16.grad).all())
+        ce_val = chunked_cross_entropy(s_base.clone().requires_grad_(True), targets, chunk_size=4)
+        self.assertAlmostEqual(ce_val.item(), F.cross_entropy(s_base, targets).item(), places=6)
 
     def test_verify_tokenizer_alignment_accepts_aligned_and_rejects_mismatched(self) -> None:
         teacher = DenseGPT(
@@ -634,6 +731,187 @@ class OPDEndToEndTest(unittest.TestCase):
             off_summary["metrics"]["valid_loss"],
             off_summary["metrics"]["initial_valid_loss"],
         )
+
+    def test_opd_cosine_lr_warmup_and_unlabeled_prompt_only_with_replay(self) -> None:
+        train_gold = builtin_rows("sft", "train")
+        valid_gold = builtin_rows("sft", "valid")
+
+        prompt_only_path = self.root / "unlabeled_prompts.jsonl"
+        replay_path = self.root / "gold_replay.jsonl"
+        valid_path = self.root / "gold_valid.jsonl"
+
+        # Unlabeled exploration prompts (no "response", extra unused "answer" field).
+        prompt_only_path.write_text(
+            "\n".join(
+                json.dumps({"id": f"p-{i}", "prompt": row["prompt"], "answer": "ignored"})
+                for i, row in enumerate(train_gold[:48])
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        replay_path.write_text(
+            "\n".join(json.dumps(row) for row in train_gold[48:]) + "\n",
+            encoding="utf-8",
+        )
+        valid_path.write_text(
+            "\n".join(json.dumps(row) for row in valid_gold) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1) Pure unlabeled prompt-only OPD with cosine LR + warmup + small loss_chunk_size.
+        out_unlabeled = self.root / "opd_unlabeled_cosine"
+        args_unlabeled = parse_args(
+            [
+                "--teacher-checkpoint",
+                str(self.teacher_ckpt),
+                "--output",
+                str(out_unlabeled),
+                "--train-data",
+                str(prompt_only_path),
+                "--valid-data",
+                str(valid_path),
+                "--student-arch",
+                "dense",
+                "--student-num-layers",
+                "1",
+                "--student-num-heads",
+                "4",
+                "--student-hidden-size",
+                "48",
+                "--student-intermediate-size",
+                "96",
+                "--trajectory-mode",
+                "student_on_policy",
+                "--objective",
+                "reverse_kl",
+                "--sft-alpha",
+                "0.0",
+                "--loss-chunk-size",
+                "5",
+                "--steps",
+                "12",
+                "--batch-size",
+                "4",
+                "--lr",
+                "0.006",
+                "--lr-schedule",
+                "cosine",
+                "--warmup-steps",
+                "3",
+                "--max-new-tokens",
+                "8",
+                "--seed",
+                "123",
+            ]
+        )
+        summary_u = run_opd(args_unlabeled)
+        validate_run_summary(summary_u)
+        self.assertTrue(summary_u["extra"]["prompt_only_train_data"])
+        self.assertEqual(summary_u["lr_schedule"], "cosine")
+        self.assertEqual(summary_u["warmup_steps"], 3)
+        self.assertEqual(summary_u["loss_chunk_size"], 5)
+        self.assertLess(
+            summary_u["metrics"]["valid_kl_loss"],
+            summary_u["metrics"]["initial_valid_kl_loss"],
+        )
+
+        # Verify warmup ramp (steps 1..3) and cosine decay (steps 3..12) in metrics.jsonl.
+        metric_rows = [
+            json.loads(line)
+            for line in (out_unlabeled / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        lrs = [row["lr"] for row in metric_rows if row["split"] == "train"]
+        self.assertEqual(len(lrs), 12)
+        self.assertAlmostEqual(lrs[0], 0.006 * (1 / 3), places=7)
+        self.assertAlmostEqual(lrs[1], 0.006 * (2 / 3), places=7)
+        self.assertAlmostEqual(lrs[2], 0.006, places=7)
+        self.assertGreater(lrs[2], lrs[6])
+        self.assertGreater(lrs[6], lrs[-1])
+
+        # 2) Unlabeled prompt-only OPD + gold replay anti-drift mixing (sft_alpha + replay_fraction + grad_accum).
+        out_replay = self.root / "opd_unlabeled_replay"
+        args_replay = parse_args(
+            [
+                "--teacher-checkpoint",
+                str(self.teacher_ckpt),
+                "--output",
+                str(out_replay),
+                "--train-data",
+                str(prompt_only_path),
+                "--valid-data",
+                str(valid_path),
+                "--replay-data",
+                str(replay_path),
+                "--replay-fraction",
+                "0.25",
+                "--sft-alpha",
+                "0.2",
+                "--student-arch",
+                "dense",
+                "--student-num-layers",
+                "1",
+                "--student-num-heads",
+                "4",
+                "--student-hidden-size",
+                "48",
+                "--student-intermediate-size",
+                "96",
+                "--trajectory-mode",
+                "mixed",
+                "--student-ratio",
+                "0.5",
+                "--grad-accum-steps",
+                "2",
+                "--loss-chunk-size",
+                "4",
+                "--steps",
+                "10",
+                "--batch-size",
+                "4",
+                "--lr",
+                "0.005",
+                "--lr-schedule",
+                "cosine",
+                "--warmup-steps",
+                "2",
+                "--max-new-tokens",
+                "8",
+                "--seed",
+                "321",
+            ]
+        )
+        summary_r = run_opd(args_replay)
+        validate_run_summary(summary_r)
+        self.assertTrue(summary_r["extra"]["prompt_only_train_data"])
+        self.assertGreater(summary_r["extra"]["replay_trajectories"], 0)
+        self.assertGreater(summary_r["extra"]["student_trajectories"], 0)
+        self.assertGreater(summary_r["extra"]["teacher_trajectories"], 0)
+        self.assertLess(
+            summary_r["metrics"]["valid_loss"],
+            summary_r["metrics"]["initial_valid_loss"],
+        )
+
+        # 3) Prompt-only train_data with sft_alpha > 0 and NO --replay-data must fail before creating output dir.
+        out_bad = self.root / "opd_unlabeled_bad_sft_alpha"
+        args_bad = parse_args(
+            [
+                "--teacher-checkpoint",
+                str(self.teacher_ckpt),
+                "--output",
+                str(out_bad),
+                "--train-data",
+                str(prompt_only_path),
+                "--valid-data",
+                str(valid_path),
+                "--sft-alpha",
+                "0.1",
+                "--steps",
+                "2",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "prompt and response"):
+            run_opd(args_bad)
+        self.assertFalse(out_bad.exists())
 
 
 if __name__ == "__main__":
