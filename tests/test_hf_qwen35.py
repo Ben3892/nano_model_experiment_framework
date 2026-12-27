@@ -309,6 +309,11 @@ class HFAdapterPureTorchTest(unittest.TestCase):
         raw.forced_reply_ids = [ord("5"), ord("5"), ord("5"), ord("5")]
         recs_no_eos = rsi_sample(adapter, [question], 1, args, 42, verifier="integer")
         self.assertEqual(recs_no_eos[0]["result"], "no_eos")
+        args.rollout_batch_size = 2
+        args.record_generated_tokens = True
+        self.assertEqual(rsi_sample(adapter, [question], 1, args, 42)[0]["generated_tokens"], 4)
+        raw.forced_reply_ids = [ord("5"), tok.eos_token_id, tok.pad_token_id, tok.pad_token_id]
+        self.assertEqual(rsi_sample(adapter, [question], 2, args, 42)[0]["generated_tokens"], 2)
 
     def test_external_train_canonical_hf_tokenizer_alignment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -399,6 +404,46 @@ def _create_tiny_qwen35_fixture(model_dir: Path) -> Path:
 @unittest.skipUnless(_HAS_TRANSFORMERS, "transformers not installed")
 class TinyQwen35EndToEndCPUTest(unittest.TestCase):
     """End-to-end Pretrain -> SFT -> Resume -> OPD -> RSI tests using real Qwen3_5ForCausalLM."""
+
+    def test_hybrid_group_transfer_and_cache_round_trip(self):
+        from scripts.depth_width.transform import calibrate, check_model
+        from src.models.qwen35_surgery import structure, transplant
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = HFCausalLM.from_pretrained(_create_tiny_qwen35_fixture(root / "base")).eval()
+            scores = torch.arange(96).repeat(4, 1)
+            widened, record = transplant(source.model, 8, 128, 0, scores)
+            self.assertEqual(record["zero_residual_layers"], [4, 5, 6, 7])
+            self.assertEqual(record["retained_source_fraction"], 1.0)
+            self.assertEqual(record["channel_sources"][2][96:], list(range(95, 63, -1)))
+            x = torch.tensor([source.encode_prompt("2+3=?")[:24]])
+            target = HFCausalLM.from_model_and_tokenizer(widened, source.tokenizer).eval()
+            with torch.no_grad():
+                expected = source(x)
+                actual = target(x)
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+                ref = actual[:, [1, -2, -1]].squeeze(0)
+            save_hf_checkpoint(target, root / "wide", stage="sft", step=1)
+            loaded = HFCausalLM.from_pretrained(root / "wide")
+            self.assertEqual(structure(loaded.model), record["structure"])
+            check_model(loaded, "2+3=?", ref)
+            importance, calibration = calibrate(loaded, [{"prompt": "2+3=?", "response": "5"}])
+            self.assertEqual(calibration["gold_tokens"], 2)
+            self.assertAlmostEqual(calibration["drop_group_nll"][1], calibration["baseline"])
+            self.assertTrue(importance[:4].sum() > 0)
+            self.assertEqual(importance[4:].sum(), 0)
+            self.assertEqual(structure(loaded.model), record["structure"])
+            narrowed, record = transplant(loaded.model, 4, 80, 1, torch.arange(128).repeat(8, 1))
+            self.assertEqual(record["layer_sources"], list(range(4)))
+            old, new = widened.model.layers[2].mlp, narrowed.model.layers[2].mlp
+            for proj in ("gate_proj", "up_proj"):
+                torch.testing.assert_close(getattr(old, proj).weight[48:], getattr(new, proj).weight)
+            torch.testing.assert_close(old.down_proj.weight[:, 48:], new.down_proj.weight)
+            self.assertNotEqual(structure(narrowed)["sha256"], structure(widened)["sha256"])
+            narrowed.model.layers[2].linear_attn.layer_idx = 5
+            with self.assertRaisesRegex(ValueError, "cache slot"):
+                structure(narrowed)
 
     def test_tiny_qwen35_sft_resume_opd_and_rsi_pipeline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
