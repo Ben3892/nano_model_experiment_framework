@@ -28,7 +28,7 @@ import math
 from pathlib import Path
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Protocol, Sequence, Tuple
 import unicodedata
 
 import torch
@@ -930,7 +930,20 @@ def _load_endpoint_model(
     return model, arch, ckpt_ref
 
 
-def run_opd(args: argparse.Namespace) -> dict[str, Any]:
+class StudentSchedule(Protocol):
+    """Optional temporary student structure. Validation runs between complete steps."""
+
+    validation_steps: Sequence[int]
+
+    def prepare(self, student: nn.Module) -> None: ...
+    def begin_step(self, step: int) -> None: ...
+    def end_step(self, step: int) -> dict[str, Any]: ...
+    def compact(self, student: nn.Module) -> None: ...
+
+
+def run_opd(
+    args: argparse.Namespace, *, schedule: Optional[StudentSchedule] = None
+) -> dict[str, Any]:
     """Execute a complete On-Policy Distillation run and write verified artifacts.
 
     All device, checkpoint, data, and tokenizer alignment validations execute
@@ -1074,6 +1087,9 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     alignment_cfg = verify_tokenizer_alignment(
         teacher, student, expected_vocab, args.seq_len
     )
+
+    if schedule is not None:
+        schedule.prepare(student)
 
     if gradient_checkpointing:
         if not is_hf_model(student):
@@ -1254,6 +1270,9 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         total_replay_trajectories = 0
         for step in range(1, args.steps + 1):
             step_start = time.monotonic()
+            # Keep the same gate until all microbatches and checkpoint replays finish.
+            if schedule is not None:
+                schedule.begin_step(step)
             optimizer.zero_grad(set_to_none=True)
             step_lr = float(optimizer.param_groups[0]["lr"])
             step_total_loss = 0.0
@@ -1538,11 +1557,17 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                     "student_init_sha256": student_init_ref.sha256 if student_init_ref else None,
                     "rollout_seconds": rollout_seconds,
                     "step_seconds": time.monotonic() - step_start,
+                    **({"schedule": schedule.end_step(step)} if schedule is not None else {}),
                 }
             )
+            if schedule is not None and step < args.steps and step in schedule.validation_steps:
+                write_metric({"step": step, "split": "valid", **evaluate_validation()})
 
         final_eval = evaluate_validation()
         write_metric({"step": args.steps, "split": "valid", **final_eval})
+
+    if schedule is not None:
+        schedule.compact(student)
 
     # Defensive verification that frozen teacher weights never changed.
     teacher_weights_after = model_weights_sha256(teacher)

@@ -405,6 +405,95 @@ def _create_tiny_qwen35_fixture(model_dir: Path) -> Path:
 class TinyQwen35EndToEndCPUTest(unittest.TestCase):
     """End-to-end Pretrain -> SFT -> Resume -> OPD -> RSI tests using real Qwen3_5ForCausalLM."""
 
+    def test_progressive_opd_schedule_and_compact_reload(self):
+        from unittest.mock import patch
+        from scripts.progressive.train import Transition, probe
+        from src.experiment_data import builtin_rows
+        from src.models.qwen35_surgery import transplant
+        from src.opd.run_opd import parse_args, run_opd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _create_tiny_qwen35_fixture(root / "tiny")
+            small = HFCausalLM.from_pretrained(base)
+            seed, _ = transplant(small.model, 8, 96, 0, torch.ones(4, 96))
+            save_hf_checkpoint(HFCausalLM.from_model_and_tokenizer(seed, small.tokenizer),
+                               root / "seed", stage="sft", step=1)
+            train = builtin_rows("sft", "train")
+            write_jsonl(root / "train.jsonl", train[:32])
+            write_jsonl(root / "replay.jsonl", train[32:64])
+            write_jsonl(root / "valid.jsonl", builtin_rows("sft", "valid"))
+            args = parse_args([
+                "--teacher-checkpoint", str(base), "--student-checkpoint", str(base),
+                "--train-data", str(root / "train.jsonl"), "--valid-data", str(root / "valid.jsonl"),
+                "--replay-data", str(root / "replay.jsonl"), "--sft-alpha", "0.15",
+                "--trajectory-mode", "mixed", "--student-ratio", "0.5", "--steps", "2",
+                "--batch-size", "2", "--seq-len", "64", "--max-new-tokens", "3",
+                "--eval-batches", "1", "--grad-accum-steps", "4", "--gradient-checkpointing",
+                "--device", "cpu", "--output", str(root / "run"),
+            ])
+            schedule = Transition("B", root / "seed", "Test?")
+            schedule.validation_steps = (1,)
+            with patch("scripts.progressive.train.GROUP", 0), \
+                    patch("scripts.progressive.train.PARAMETERS", small.num_parameters()):
+                result = run_opd(args, schedule=schedule)
+            rows = [json.loads(s) for s in (root / "run/metrics.jsonl").read_text().splitlines()]
+            self.assertEqual([r["step"] for r in rows if r["split"] == "valid"], [0, 1, 2])
+            self.assertEqual(rows[1]["schedule"]["z"], 1.0)
+            self.assertLess(rows[3]["schedule"]["z"], 1.0)
+            self.assertTrue(result["extra"]["teacher_weights_unchanged"])
+            loaded = HFCausalLM.from_pretrained(root / "run/checkpoint")
+            self.assertEqual(len(loaded.model.model.layers), 4)
+            torch.testing.assert_close(probe(loaded, schedule.prompt), schedule.reference)
+
+    def test_frozen_group_checkpoint_gradients_and_hard_export(self):
+        from src.models.qwen35_progressive import FrozenGroup
+        from src.models.qwen35_surgery import transplant
+
+        with tempfile.TemporaryDirectory() as tmp:
+            small = HFCausalLM.from_pretrained(_create_tiny_qwen35_fixture(Path(tmp) / "tiny"))
+            seed, _ = transplant(small.model, 8, 96, 0, torch.ones(4, 96))
+            # The copied last group is initially identity. Give it real residuals.
+            for i in range(4):
+                seed.model.layers[i + 4].load_state_dict(seed.model.layers[i].state_dict())
+            shallow, _ = transplant(seed, 4, 128, 0, torch.ones(8, 96))
+            student = HFCausalLM.from_model_and_tokenizer(shallow, small.tokenizer).eval()
+            x = torch.tensor([[2, 4, 5, 9, 8, 1]])
+            with torch.no_grad():
+                base = student(x)
+                full = seed.eval()(x).logits
+                gate = FrozenGroup(shallow, seed, 0)
+                torch.testing.assert_close(student(x), base, atol=0, rtol=0)
+                gate.set_gate(1)
+                torch.testing.assert_close(student(x), full, atol=1e-5, rtol=1e-5)
+                with self.assertRaises(ValueError):
+                    gate.remove()
+                gate.set_gate(0.4)
+                self.assertFalse(torch.equal(student(x), base))
+                self.assertTrue(torch.equal(student.generate(x, 3, temperature=0, use_cache=True),
+                                            student.generate(x, 3, temperature=0, use_cache=False)))
+
+            def grad():
+                student.train().zero_grad(set_to_none=True)
+                gate.set_gate(0.4)
+                shallow.model(x, use_cache=False).last_hidden_state[..., 0].sum().backward()
+                self.assertTrue(all(p.grad is None and not p.requires_grad for p in gate.blocks.parameters()))
+                self.assertEqual(len(gate.calls), 8)
+                # Only input tokens receive this gradient when using the body alone.
+                return shallow.model.embed_tokens.weight.grad.clone()
+
+            expected = grad()
+            self.assertGreater(expected.norm().item(), 0)
+            student.enable_gradient_checkpointing(use_reentrant=False)
+            torch.testing.assert_close(grad(), expected)
+            self.assertGreater(gate.calls["0.attention.grad"], 1)
+            gate.set_gate(0)
+            gate.remove()
+            self.assertEqual(shallow.model.layers[0].linear_attn.layer_idx, 0)
+            self.assertEqual(shallow.model.layers[3].self_attn.layer_idx, 3)
+            with torch.no_grad():
+                torch.testing.assert_close(student.eval()(x), base, atol=0, rtol=0)
+
     def test_hybrid_group_transfer_and_cache_round_trip(self):
         from scripts.depth_width.transform import calibrate, check_model
         from src.models.qwen35_surgery import structure, transplant
