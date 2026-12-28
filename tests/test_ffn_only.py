@@ -12,6 +12,20 @@ from src.models.qwen35_surgery import transplant
 
 
 class FFNOnlyTests(unittest.TestCase):
+    def test_change_in_pass1_gains_pairs_all_four_measurements(self):
+        from scripts.ffn_only.analysis import gain_difference
+
+        def doc(pairs):
+            return {"sampled": {"scores": [{"id": i, "correct": hits} for i, hits in pairs]}}
+
+        # After matching the shuffled IDs, both questions gained one fewer hit.
+        control = (doc([(1, 1), (2, 3)]), doc([(2, 6), (1, 3)]))
+        pruned = (doc([(2, 1), (1, 0)]), doc([(1, 1), (2, 3)]))
+        result = gain_difference(control, pruned)
+        self.assertAlmostEqual(result["delta"], -1 / 6)
+        for bound in result["ci95"]:
+            self.assertAlmostEqual(bound, -1 / 6)
+
     def test_nested_maps_ignore_inserted_copies_and_reject_wrong_original(self):
         deep = dict(layer_sources=[0, 1, 0, 1], zero_residual_layers=[2, 3],
                     channel_sources=[[0, 2], [0, 1], [], []])
