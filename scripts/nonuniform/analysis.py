@@ -1,5 +1,6 @@
 """Check the physical budgets and replay the signed allocation and paired dev analysis."""
 import argparse
+from collections import Counter
 import csv
 import math
 from pathlib import Path
@@ -62,6 +63,21 @@ def verify_nll(doc):
         raise ValueError("Inconsistent dev NLL")
 
 
+def greedy_transitions(a, b):
+    """Distinguish a change in truncation from a change in correct answers."""
+    def group(q):
+        return "no_eos" if q["no_eos"] else "correct" if q["correct"] else "other"
+
+    right = {q["id"]: q for q in b["greedy"]["scores"]}
+    counts = {"all": Counter(), "complex": Counter()}
+    for left in a["greedy"]["scores"]:
+        key = group(left) + "_to_" + group(right[left["id"]])
+        counts["all"][key] += 1
+        if left["family"].endswith("_complex"):
+            counts["complex"][key] += 1
+    return counts
+
+
 def analyze(prev, out):
     check_lock(out)
     cal = read(out / "calibration.json")
@@ -121,6 +137,8 @@ def analyze(prev, out):
                  pre=effects(docs["A"][0], docs["B"][0]), post=effects(docs["A"][1], docs["B"][1]),
                  pass1_gain_difference=gain_difference(docs["A"], docs["B"]))
     allocation_table(cal, out)
+    write(out / "greedy_transitions.json", {
+        phase: greedy_transitions(docs["A"][i], docs["B"][i]) for i, phase in enumerate(("pre", "post"))})
     write(out / "comparison.json", stats)
     print("Paired pass@1", stats["pre"]["all"]["pass1"], stats["post"]["all"]["pass1"])
 
