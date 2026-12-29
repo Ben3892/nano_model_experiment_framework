@@ -4,6 +4,8 @@
 
 单机 GPU 的 Qwen3 预训练、权重转换和 GRPO 后训练入口见下文 [Megatron Bridge 与 verl](#bridge-verl)。
 
+[OPD 与 RSI 研究计划](docs/research_plan.md) 从逐题回放开始，区分新增可解题与重复答对，再用权重和数据交叉实验、教师纠错测试决定每道题采用哪种训练方式。文末提供无需训练的迁移统计示例。
+
 ## PyTorch CPU 实验
 
 在仓库根目录运行。已有 PyTorch 2.6 或更新版本时可以直接执行训练命令。
