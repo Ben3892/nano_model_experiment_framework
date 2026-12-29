@@ -571,8 +571,16 @@ class HFCausalLM(nn.Module):
             resolved_spec,
             local_files_only=local_files_only,
         )
+        model_cls = transformers.AutoModelForCausalLM
+        config_path = candidate_path / "config.json"
+        if is_local_dir and config_path.is_file():
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if raw.get("model_type") == "qwen3_5_text" and "ffn_intermediate_sizes" in raw:
+                # Local, explicitly supported subclass. No checkpoint-provided code.
+                from .qwen35_layerwise import LayerwiseQwen35ForCausalLM
+                model_cls = LayerwiseQwen35ForCausalLM
         hf_model = _from_pretrained_with_compat(
-            transformers.AutoModelForCausalLM,
+            model_cls,
             resolved_spec,
             torch_dtype=resolved_dtype,
             use_kernels=use_kernels,

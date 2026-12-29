@@ -21,9 +21,14 @@ def structure(model):
         raise ValueError("Expected complete Qwen3.5 LLLF groups")
     if model.lm_head.weight is not model.model.embed_tokens.weight:
         raise ValueError("Expected tied embeddings")
+    widths = getattr(cfg, "ffn_intermediate_sizes", [cfg.intermediate_size] * len(layers))
+    if len(widths) != len(layers):
+        raise ValueError("Invalid width count")
     for i, block in enumerate(layers):
         attn = block.linear_attn if layout[i] == "linear_attention" else block.self_attn
-        if attn.layer_idx != i or block.mlp.down_proj.in_features != cfg.intermediate_size:
+        shape = (widths[i], cfg.hidden_size)
+        if (attn.layer_idx != i or block.mlp.down_proj.weight.shape != shape[::-1]
+                or any(p.weight.shape != shape for p in (block.mlp.up_proj, block.mlp.gate_proj))):
             raise ValueError(f"Inconsistent dimensions or cache slot at layer {i}")
     desc = {k: getattr(cfg, k) for k in (
         "model_type", "hidden_size", "num_hidden_layers", "intermediate_size",
@@ -31,6 +36,8 @@ def structure(model):
         "linear_key_head_dim", "linear_value_head_dim", "linear_num_key_heads",
         "linear_num_value_heads", "linear_conv_kernel_dim", "tie_word_embeddings", "layer_types",
     )}
+    if hasattr(cfg, "ffn_intermediate_sizes"):
+        desc["ffn_intermediate_sizes"] = list(widths)
     desc["parameters"] = sum(p.numel() for p in model.parameters())
     desc["sha256"] = manifest_sha256(desc)
     return desc
@@ -77,14 +84,28 @@ def transfer_mlp(src, dst, indices):
 def transplant(src, depth, width, group, importance):
     """Construct new decoder blocks to ensure current indices in every hybrid cache."""
     before = structure(src)
+    if "ffn_intermediate_sizes" in before:
+        raise ValueError("Transplant requires a uniform source")
     cfg = deepcopy(src.config)
     mapping, inserted = layer_map(cfg.num_hidden_layers, depth, group)
     if tuple(importance.shape) != (cfg.num_hidden_layers, cfg.intermediate_size):
         raise ValueError("Need one score per source layer and FFN channel")
-    cfg.num_hidden_layers, cfg.intermediate_size = depth, width
+    model_cls = type(src)
+    if isinstance(width, (list, tuple)):
+        if (depth != cfg.num_hidden_layers or len(width) != depth
+                or any(type(w) is not int or not 0 < w <= cfg.intermediate_size for w in width)):
+            raise ValueError("Layerwise pruning requires one retained width per source layer")
+        from .qwen35_layerwise import LayerwiseQwen35ForCausalLM
+        model_cls = LayerwiseQwen35ForCausalLM
+        widths = cfg.ffn_intermediate_sizes = list(width)
+        cfg.intermediate_size = sum(widths) // depth  # nominal width for HF config
+    else:
+        widths = [width] * depth
+        cfg.intermediate_size = width
+    cfg.num_hidden_layers = depth
     cfg.layer_types = GROUP * (depth // 4)
     with torch.device(src.lm_head.weight.device):
-        dst = type(src)(cfg).to(dtype=src.lm_head.weight.dtype)
+        dst = model_cls(cfg).to(dtype=src.lm_head.weight.dtype)
     dst.model.embed_tokens.load_state_dict(src.model.embed_tokens.state_dict())
     dst.model.norm.load_state_dict(src.model.norm.state_dict())
     dst.tie_weights()
@@ -95,7 +116,7 @@ def transplant(src, depth, width, group, importance):
         for name, child in old.named_children():
             if name != "mlp":
                 getattr(new, name).load_state_dict(child.state_dict(), strict=True)
-        ids = channel_map(importance[j], width)
+        ids = channel_map(importance[j], widths[i])
         rescaled += transfer_mlp(old.mlp, new.mlp, ids)
         channel_ids.append(ids.tolist())
         if i in inserted:
@@ -111,7 +132,7 @@ def transplant(src, depth, width, group, importance):
         if j not in mapping:
             retained -= sum(p.numel() for p in block.parameters())
         else:
-            retained -= max(0, before["intermediate_size"] - width) * 3 * cfg.hidden_size
+            retained -= max(0, before["intermediate_size"] - widths[mapping.index(j)]) * 3 * cfg.hidden_size
     record = {
         "structure": after, "source_structure": before, "layer_sources": mapping,
         "zero_residual_layers": inserted, "channel_sources": channel_ids,
