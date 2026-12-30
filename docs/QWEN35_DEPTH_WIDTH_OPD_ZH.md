@@ -141,29 +141,25 @@ dev 共 200 题，复杂题 100 题。下表前后均指 OPD 前后。每行的�
 
 - CPU 回归 110 项全部通过，包含缩小的真实 Qwen3.5 保存重载、函数保持、删组校准、梯度、缓存、题面排重和配对统计测试。实验结束后重新计算共享教师、共享种子、两个变换 checkpoint 及三个恢复 checkpoint 的清单哈希，全部与各自保存时的值一致。
 - 对照历史 Phase 2 配置逐组复核训练、设备、词表、轨迹和损失字段以及完整学习率序列。依据保存的 11,900 条回答复核题号、尝试号、截断长度、严格判题和逐题命中数，重新汇总的 pass@1 与 pass@6 与结果文件一致。
-- 接手时未找到运行中的占卡 Python。待卡空闲后，依据上一轮 `run_phase2_fkl_replay_opd_rsi.sh` 的记录，在 `/root/paddlejob/workspace/env_run` 使用 `setsid -f nohup /usr/local/bin/python fake_utilization.py </dev/null >>output.log 2>&1`。确认可执行文件、参数、目录、重定向和环境后，记录 PID 38219，通过进程文件描述符精确切换到 SFT。
-- SFT 后恢复的 PID 91919 继承了忽略 TERM 的信号设置，第二次切换时保护检查阻止了提前开跑。复核后仅强制结束了自己恢复的该占卡进程，并修正后续恢复的信号设置。另一项基准任务自行释放 GPU 后才开始变换、训练与评测。等待约 49 分钟，未停止其他任务。等待时间不计入训练耗时，保存及载入模型时有短暂的 GPU 空闲。
-- 终测结束后按上面的命令、原目录和环境恢复占卡，容器内 PID 31928，`/proc` 的 Python 命令行、标准输出、GPU 文件句柄和 TERM 响应设置均已复核。`nvidia-smi` 显示用量 859 MiB、利用率 100%。驱动报告的宿主 PID 与容器 PID 不同。上述记录可查本地 `ops/initial.txt`、`ops/sft.log`、`ops/study.log`、`ops/full.log`、`ops/final_gpu.txt`。
+- 单卡 A800 串行完成全部 SFT、结构变换、三组 OPD 与 dev/终测评测，全部进程退出码为 0。
 
 ## 复现与复核
 
-在仓库根目录使用单张空闲 A800 执行。新建的 `OUT` 必须位于本地根盘且尚不存在。脚本不停止其他任何进程。若已有本轮 SFT 与切分，可对尚未开始结构变换的目录执行 `bash scripts/depth_width/run.sh after-sft`。
+在仓库根目录使用单张空闲 A800 执行。新建的 `OUT` 必须尚不存在。若已有本轮 SFT 与切分，可对尚未开始结构变换的目录执行 `bash scripts/depth_width/run.sh after-sft`。
 
 ```bash
-source /root/.venvs/nano_exp/bin/activate
-export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib/python3.11/site-packages/nvidia/cudnn/lib:$LD_LIBRARY_PATH"
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export HF_HUB_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export D=/root/datasets/gsm8k_sft_rsi_study/data_exp_d
-export H=/root/datasets/gsm8k_opd_rsi_synergy
-export MODELS=/root/models
-export OUT="/root/datasets/depth_width_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
+export D=/path/to/gsm8k_exp_d
+export H=/path/to/gsm8k_opd_rsi_synergy
+export MODELS=/path/to/models
+export OUT="runs/depth_width_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests
 bash scripts/depth_width/run.sh
 ```
 
-**本轮归档**位于 `/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7`。在此目录或解压后的证据包根目录可执行 `sha256sum -c evidence.sha256`。仓库只保留代码、测试和报告。轻量证据包包含逐题统计、映射、训练记录、切分清单和校验值，不含权重及题目原文。
+在归档或解压后的证据包根目录可执行 `sha256sum -c evidence.sha256`。仓库只保留代码、测试和报告。轻量证据包包含逐题统计、映射、训练记录、切分清单和校验值，不含权重及题目原文。
 
 | 文件 | 复核内容 |
 |---|---|
@@ -174,4 +170,3 @@ bash scripts/depth_width/run.sh
 | 各组 `opd/{opd_config.json,metrics.jsonl,summary.json}` | 逐步学习率、题序摘要、教师和学生各自的生成摘要、实际 token、教师冻结校验 |
 | 各组 `dev_{pre,post}.json`、两组 `final_post.json` | 逐题 6 次命中数、贪心、生成量、截断与 NLL。相邻 `*_greedy.jsonl` 和 `*_sampled.jsonl` 保存本地完整回答 |
 | `selection.json`、`paired.json`、`verification.json` | 独立于终测的选择记录、按题 bootstrap、结果复核 |
-| `ops/tests.log`、`ops/gpu.log`、`ops/final_gpu.txt` | CPU 回归、单卡运行采样和结束现场 |

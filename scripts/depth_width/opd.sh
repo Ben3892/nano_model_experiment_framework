@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${OUT:?Set OUT to the experiment directory}"
-D=${D:-/root/datasets/gsm8k_sft_rsi_study/data_exp_d}
+D=${D:-runs/data_exp_d}
 case "$1" in
   original) init="$OUT/seed/checkpoint";;
   shallow|deep) init="$OUT/$1/checkpoint";;

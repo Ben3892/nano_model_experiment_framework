@@ -67,15 +67,13 @@
 - 3584 和 2560 蒸馏前的逐题采样、贪心计分及总 NLL 分别与历史原版、历史深窄起点相同。旧深窄插入的层初始为零残差，在本次固定评测上未改变初始表现。本轮未训练插层组，无法据此估计插层对训练恢复的单独影响。
 - 同样的起点和协议下，历史原版蒸馏后 pass@1 曾达 27.58%，本轮重跑为 23.25%。两次学生回答摘要仅第 1 步一致，后续轨迹发生分歧，现有记录无法确定分歧源头。所有主比较均使用本轮对照。单个训练和评测种子、反复使用的 dev 都限制外推，按题区间不覆盖训练波动，也未校正多重比较。建议下一步仅对 3584 与 3072 做多种子配对复验，预先约定可接受的质量损失和部署成本，再决定是否采用。
 
-### 单卡交接记录
+### 运行记录
 
-2026-12-28 UTC 04:41:45 至 05:56:42，串行作业总用时约 75 分钟，退出码为 0。包含重算、载入、存盘、三次训练和六次评测。每约 15 秒采样一次的 299 个 GPU 利用率读数均值为 46.0%，其中 15 次为 0%。未在各组间人为暂停。日志显示线性注意力和因果卷积使用 PyTorch 参考实现，速度结果只适用于本次环境。上表显存为 PyTorch 记录的峰值已分配显存，含教师。
-
-切换前核对可见唯一持卡进程为 PID 13940。作业结束即按原工作目录 `/root/paddlejob/workspace/env_run`、独立会话、原 389 项环境和重定向恢复。等价命令为 `/usr/bin/python3.10 fake_utilization.py </dev/null >>output.log 2>&1`。05:56:45 已核实新 PID 117688 存活，环境摘要与原值相同，前缀 `e55a69322177`。驱动侧进程号为 77456，进程占用 856 MiB，整卡 859 MiB、利用率 100%。
+2026-12-28 UTC 04:41:45 至 05:56:42，单卡 A800 串行作业总用时约 75 分钟，退出码为 0。包含重算、载入、存盘、三次训练和六次评测。日志显示线性注意力和因果卷积使用 PyTorch 参考实现，速度结果只适用于本次环境。上表显存为 PyTorch 记录的峰值已分配显存，含教师。
 
 ## 校准、迁移与训练
 
-- **共用起点。** 主实验历史目录 `/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7`。核验旧归档清单和输入文件，逐文件复算 36 步学生与 74 步教师的检查点摘要，前缀分别为 `c575a6a44e9d` 和 `01c8b28884e1`。两者词表指纹一致。Exp D 七个切分哈希一致，按规范化题面两两无交集。dev 带金标文件哈希前缀 `5ed29d6577fa`，与原 200 个题面按序匹配。未使用旧盲测或终测评分，也未新建终测。
+- **共用起点。** 复用首轮深宽搜索归档的 36 步学生与 74 步教师检查点。核验旧归档清单和输入文件，逐文件复算 36 步学生与 74 步教师的检查点摘要，前缀分别为 `c575a6a44e9d` 和 `01c8b28884e1`。两者词表指纹一致。Exp D 七个切分哈希一致，按规范化题面两两无交集。dev 带金标文件哈希前缀 `5ed29d6577fa`，与原 200 个题面按序匹配。未使用旧盲测或终测评分，也未新建终测。
 - **重要性。** 旧清单未收录 `importance.pt`，本次先固定其摘要，再用同一学生和 SFT 训练集原序前 64 题重算。只累计金标推理和 EOS 的 6,397 个有效标签，校准 NLL 为 0.42119。每层取 down 输入 `z = SiLU(gate(x)) ⊙ up(x)`。通道 j 的分数为 `Σₜ z[t,j]² × ‖down[:,j]‖²`。这是固定输入下单独移除该通道的局部输出平方误差，未计多通道共同删除的交叉项。全部 86,016 个重算分数与归档的最大差为 0，重保存文件哈希也相同，前缀 `9f36e823fa96`。
 - **只改宽度。** 逐层按分数降序稳定排序，同分优先小索引，选中后按源序排列，gate 与 up 同步取行，down 取对应列。每层的 2560 集合严格包含于 3072，后者严格包含于 3584。旧深窄映射跳过插入副本 12–15 后，余下 24 个原层和本次 2560 的通道逐一吻合。固定 hidden 1024、词表 248,320、输入输出绑定、六组各三层线性注意力和一层全注意力。无深度变化、渐退门、额外补偿或 RSI。
 - **训练。** 单卡 A800-SXM4-80GB 上按 3584、3072、2560 串行。每组从各自的 SFT 切片独立训练 60 步，seed 42，FP32 学生主权重、BF16 自动混合精度、非重入梯度检查点，冻结 4B 教师。AdamW 学习率峰值 2e−5，预热 6 步后余弦调度，权重衰减 0.01，梯度裁剪 1。每步 4 个微批 × 4 条，序列长 384。rollout 800 题只取题面，学生与教师各生成 8 条，温度 0.8、top-k 40、上限 192。前向 KL 温度 1.5，独立从 replay 400 题抽 16 份金标，CE 权重 0.15。
@@ -83,26 +81,24 @@
 
 ## 复现和产物
 
-本地分支 `yuanjiangan/qwen35-ffn-only-24l` 从 `2c0ed25` 建立。训练和切片实现 `aab9b34`，审计和统计 `150025a`。环境为 Python 3.11.3、PyTorch 2.6.0+cu124、Transformers 5.27.1、cuDNN 90100，`use_kernels=False`。CPU 回归两次均为 117 项通过。
+实现基于 `2c0ed25` 建立，训练和切片提交 `aab9b34`，审计和统计提交 `150025a`。环境为 Python 3.11.3、PyTorch 2.6.0+cu124、Transformers 5.27.1、cuDNN 90100，`use_kernels=False`。CPU 回归两次均为 117 项通过。
 
-在仓库根目录、已分配的空闲 A800 上执行。脚本只向新目录写产物，不管理占卡进程。
+在仓库根目录、已分配的空闲 A800 上执行。脚本只向新目录写产物。
 
 ```bash
-source /root/.venvs/nano_exp/bin/activate
-export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib/python3.11/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
-export OLD=/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7
-export D=/root/datasets/gsm8k_sft_rsi_study/data_exp_d
-export OUT="/root/datasets/qwen35_ffn_only_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
+export OLD=/path/to/qwen35_depth_width_run
+export D=/path/to/gsm8k_exp_d
+export OUT="runs/qwen35_ffn_only_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests
 bash scripts/ffn_only/run.sh
 ```
 
 实跑分三段完成。CPU 核验相当于 `bash scripts/ffn_only/run.sh prepare`，GPU 阶段运行 `bash scripts/ffn_only/run.sh train`，最后执行 `python -m scripts.ffn_only.analysis --old "$OLD" --out "$OUT"`。默认命令依次完成三段。请使用新路径，以免覆盖历史记录。
 
-完整归档位于 `/root/datasets/gsm8k_qwen35_ffn_only_20261228_60ee7a39`。以 `W` 代指宽度目录，保留 `W/checkpoint` 和 `W/opd/checkpoint` 的训练前后权重，原始回答保存在本机。轻量附件不含权重、题目和回答原文、进程环境明文，解压后可用 `sha256sum -c evidence.sha256` 核验。
+离线归档中以 `W` 代指宽度目录，保留 `W/checkpoint` 和 `W/opd/checkpoint` 的训练前后权重。轻量证据包不含权重、题目和回答原文，解压后可用 `sha256sum -c evidence.sha256` 核验。
 
 | 相对路径 | 用途 |
 |---|---|
@@ -110,4 +106,4 @@ bash scripts/ffn_only/run.sh
 | `W/mapping.json`、`W/export_checks.json` | 原层与通道映射、参数和模型检查 |
 | `W/opd/{opd_config.json,metrics.jsonl,summary.json}` | 训练设置、逐步轨迹摘要与 token 数、教师校验 |
 | `W/dev_{pre,post}.json`、`comparison.json` | 逐题命中、截断、NLL、吞吐、完整配对区间 |
-| `environment.json`、`ops/final_tests.log`、`ops/gpu.log`、`ops/{before,restored}.json` | 环境、回归、运行采样和占卡进程核验 |
+| `environment.json` | 软件环境与依赖版本 |

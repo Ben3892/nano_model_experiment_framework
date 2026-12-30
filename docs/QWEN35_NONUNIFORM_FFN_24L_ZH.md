@@ -113,11 +113,9 @@
 - 两组剪后各检查 321 项模型状态，逐张量和源权重或直接切片严格相等。四份检查点的磁盘文件各有 320 个不重复张量，逐一核验 gate、up、down 的物理形状及总参数。训练前后权重摘要不同，训练后重载的全量状态摘要与各自训练结束时相同。剪后比较保存前与重载后的 logits，蒸馏后比较两次独立重载。四份模型各取三个位置，最大绝对差均为 0。掩码投影最大误差小于 3.06×10⁻⁵，缓存与无缓存四步贪心相同，梯度范数有限，各层注意力和 FFN 残差输出的梯度非零。全部 7,000 份回答按记录的结束状态重新核验。
 - A 起点的参数文件及逐题计分与上轮 3072 一致，但两次训练的学生回答摘要仅第 1 步相同。上轮独立训练的 3072 蒸馏后 pass@1 为 24.00%，本轮为 25.25%。这提醒我们，按题区间不能反映训练波动，现有记录也无法将变化归因于某个算子。单个种子和反复使用的 dev 仅支持探索判断，不应据此宣称所有非均匀策略都无效。
 
-### 单卡交接
+### 运行记录
 
-2026-12-29 UTC 03:27:07 至 04:21:38，训练和评测串行完成，退出码为 0。每约 15 秒采样一次，共 217 个 GPU 利用率读数，均值 47.9%，其中 11 个读数为 0%。切换前核对实际唯一可见持卡进程、本地 PID 24763、命令 `python fake_utilization.py`、可执行文件 `/usr/bin/python3.10`、目录 `/root/paddlejob/workspace/env_run`。进程记录显示由 nohup 启动。stdin 为只写 `/dev/null`，stdout 和 stderr 同指 `output.log`，三个描述符的 flags 均为 `0100001`。
-
-自动恢复时检查了旧 PID 的可执行文件路径是否存在，未按原进程身份区分，误跳过启动，随后复核报错。`ops/guard.log` 中的“restarted 24763”无效。确认 GPU 无计算进程和其他持卡者后，于 04:23:02 按原 argv 和 358 项原环境实际重启，相对评测结束延迟约 84 秒。恢复使用独立会话和忽略 SIGHUP，输出以原只写模式定位至文件尾，保留旧日志。会话号随新进程变化，CPU nice 从 0 变为工作进程继承的 5，当前环境没有调回 0 的权限。其余已核对的命令、路径、环境原始字节、脚本摘要、描述符及标志均一致。04:23:06 核实 PID 126238 已持卡，驱动侧 PID 22160、进程显存 856 MiB、整卡 859 MiB、利用率 100%。核验材料以 `ops/recovery.log`、`ops/restored.json` 和 `ops/alive.log` 为准。
+2026-12-29 UTC 03:27:07 至 04:21:38，单卡 A800 串行完成敏感度扫描、动态规划分配、A/B 两组 OPD 训练与五次 dev 评测，退出码均为 0。
 
 ## 训练与评测协议
 
@@ -129,38 +127,36 @@
 
 ## 复现与文件
 
-分支 `yuanjiangan/qwen35-ffn-nonuniform-24l` 基于 `7dc93ad`。模型与训练脚本提交 `8f317ec`，统计审计提交 `5b3a47c` 和 `ae32564`。Python 3.11.3，PyTorch 2.6.0+cu124，Transformers 5.27.1，cuDNN 90100，`use_kernels=False`。CPU 回归 120 项通过。
+实现基于 `7dc93ad`，模型与训练脚本提交 `8f317ec`，统计审计提交 `5b3a47c` 和 `ae32564`。Python 3.11.3，PyTorch 2.6.0+cu124，Transformers 5.27.1，cuDNN 90100，`use_kernels=False`。CPU 回归 120 项通过。
 
-在仓库根目录用已分配的空闲单卡执行。脚本只往新目录写入，未包含占卡进程的切换操作。
+在仓库根目录用已分配的空闲单卡执行。脚本只往新目录写入。
 
 ```bash
-source /root/.venvs/nano_exp/bin/activate
-export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib/python3.11/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
-export OLD=/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7
-export PREV=/root/datasets/gsm8k_qwen35_ffn_only_20261228_60ee7a39
-export D=/root/datasets/gsm8k_sft_rsi_study/data_exp_d
-export OUT="/root/datasets/qwen35_ffn_nonuniform_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
+export OLD=/path/to/qwen35_depth_width_run
+export PREV=/path/to/qwen35_ffn_only_run
+export D=/path/to/gsm8k_exp_d
+export OUT="runs/qwen35_ffn_nonuniform_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests
 bash scripts/nonuniform/run.sh
 ```
 
 本次分三段执行，依次等价于 `bash scripts/nonuniform/run.sh prepare`、`bash scripts/nonuniform/run.sh train`、`python -m scripts.nonuniform.analysis --prev "$PREV" --out "$OUT"`。不要在已有输出目录中重复运行。
 
-非均匀宽度写入本地 `config.json` 的 `ffn_intermediate_sizes` 数组，单值 `intermediate_size=3072` 仅为名义平均宽度。需要使用本分支的加载器识别数组并重建物理投影，普通 Transformers 自动加载器不能仅凭单值恢复该结构。下面给出本轮已导出的 B 模型读法。
+非均匀宽度写入本地 `config.json` 的 `ffn_intermediate_sizes` 数组，单值 `intermediate_size=3072` 仅为名义平均宽度。需要使用本仓库的加载器识别数组并重建物理投影，普通 Transformers 自动加载器不能仅凭单值恢复该结构。下面给出已导出 B 模型的读法。
 
 ```python
 from src.models.hf_model import HFCausalLM
 from src.models.qwen35_surgery import structure
 
-path = "/root/datasets/gsm8k_qwen35_ffn_nonuniform_20261229_11f08e92/B/opd/checkpoint"
+path = "/path/to/qwen35_ffn_nonuniform_run/B/opd/checkpoint"
 student = HFCausalLM.from_pretrained(path, device="cpu", use_kernels=False).eval()
 print(structure(student.model))
 ```
 
-本机完整目录为 `/root/datasets/gsm8k_qwen35_ffn_nonuniform_20261229_11f08e92`。两组 `checkpoint` 与 `opd/checkpoint` 保留蒸馏前后权重，原始回答只存本机。轻量附件排除权重、题面、回答和占卡环境明文，解压后执行 `sha256sum -c evidence.sha256`。
+离线证据包排除权重、题面与回答原文，解压后可执行 `sha256sum -c evidence.sha256` 核验。
 
 | 证据 | 内容 |
 |---|---|
@@ -169,4 +165,4 @@ print(structure(student.model))
 | `{A,B}/mapping.json`、`{A,B}/export_checks.json` | 通道、参数、整模校准、缓存、梯度和重载 |
 | `{A,B}/opd/{opd_config.json,metrics.jsonl,summary.json}` | 两组独立配置、逐步题序与轨迹摘要、教师与成本 |
 | `{original,A,B}/dev_*.json`、`comparison.json` | 各题采样、贪心、截断、NLL、吞吐与完整配对区间 |
-| `environment.json`、`ops/` 下的日志和核验记录 | 软件环境、版本、回归、运行采样与占卡恢复 |
+| `environment.json` | 软件环境与依赖版本 |

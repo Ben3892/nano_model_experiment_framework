@@ -2,9 +2,9 @@
 # Run from the repo root on a free GPU. All original model and data directories are read-only inputs.
 set -euo pipefail
 : "${OUT:?Set OUT to a new experiment directory}"
-OLD=${OLD:-/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7}
-PREV=${PREV:-/root/datasets/gsm8k_qwen35_ffn_only_20261228_60ee7a39}
-D=${D:-/root/datasets/gsm8k_sft_rsi_study/data_exp_d}
+OLD=${OLD:-runs/qwen35_depth_width}
+PREV=${PREV:-runs/qwen35_ffn_only}
+D=${D:-runs/data_exp_d}
 export HF_HUB_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 args=(--prev "$PREV" --old "$OLD" --data "$D" --out "$OUT")

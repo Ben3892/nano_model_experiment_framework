@@ -2,9 +2,9 @@
 # Execute from the repository root on one free GPU. No process management.
 set -euo pipefail
 : "${OUT:?Set OUT to a new directory outside the repository}"
-export D=${D:-/root/datasets/gsm8k_sft_rsi_study/data_exp_d}
-export H=${H:-/root/datasets/gsm8k_opd_rsi_synergy}
-export MODELS=${MODELS:-/root/models}
+export D=${D:-runs/data_exp_d}
+export H=${H:-runs/gsm8k_opd_rsi_synergy}
+export MODELS=${MODELS:-models}
 export HF_HUB_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 case "${1:-all}" in

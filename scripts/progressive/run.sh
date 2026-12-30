@@ -2,8 +2,8 @@
 # Run from the repository root with a free A800. No process management.
 set -euo pipefail
 : "${OUT:?Set OUT to a fresh experiment path}"
-OLD=${OLD:-/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7}
-D=${D:-/root/datasets/gsm8k_sft_rsi_study/data_exp_d}
+OLD=${OLD:-runs/qwen35_depth_width}
+D=${D:-runs/data_exp_d}
 export HF_HUB_OFFLINE=1 USE_HUB_KERNELS=0 TORCH_COMPILE_DISABLE=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 args=(--old "$OLD" --data "$D" --out "$OUT")

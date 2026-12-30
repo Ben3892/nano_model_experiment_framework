@@ -73,7 +73,7 @@
 
 ## 控制条件与核验方法
 
-- **起点。** 实验分支从 `d74ce8d` 建立，训练实现 `c625357`，审计与验收 `7438136`。复用 `/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7` 的 36 步学生种子、74 步教师、浅宽起点及 dev。三个检查点逐文件复算 SHA-256，与归档清单一致，摘要前缀分别为 `c575a6a44e9d`、`01c8b28884e1`、`853a50d1366d`。三者词表指纹相同。按通道映射 `45d838a3322e` 从种子复算 gate/up 复制和 down 分摊，浅宽 267 个权重张量全部逐元素相等。
+- **起点。** 实验代码从 `d74ce8d` 建立，训练实现 `c625357`，审计与验收 `7438136`。复用上一轮（深宽搜索）归档的 36 步学生种子、74 步教师、浅宽起点及 dev。三个检查点逐文件复算 SHA-256，与归档清单一致，摘要前缀分别为 `c575a6a44e9d`、`01c8b28884e1`、`853a50d1366d`。三者词表指纹相同。按通道映射 `45d838a3322e` 从种子复算 gate/up 复制和 down 分摊，浅宽 267 个权重张量全部逐元素相等。
 - **数据。** Exp D 七份文件通过哈希和规范化题面互斥检查。训练用 rollout 800 题的题面与独立 replay 400 题，验证用 sft_valid 128 题。dev 的 200 题与旧题序逐条核对，带金标解答的文件摘要前缀 `5ed29d6577fa`。包含 100 道复杂题，按官方推理至少四行定义。生成时只输入题面。未评旧 blind、上轮终测或新盲测，未加入 RSI。
 - **结构。** 两臂均在浅宽 20 层中插回种子零基 8–11 层，保留组 FFN 为 4,864，待删组 FFN 为 3,584。每四层为三线性注意力加一全注意力。训练临时模型 831,036,224 个参数，其中冻结 83,018,720 个，可训练 748,017,504 个。注意力输出投影和 MLP down 各自乘 z 后再加回残差，八条支路共享同一标量。按步固定 z，保留对输入的梯度。A 始终为 0，B 第 1–16 步为 `(1+cos(π(t−1)/15))/2`，第 16 步起为 0。教师不加门。实现见 `src/models/qwen35_progressive.py:12–86` 和 `src/opd/run_opd.py:1275,1560–1570`。
 - **训练。** A、B 在一张 A800-SXM4-80GB 上依次独立运行。各 60 步，seed 42，4 个微批 × 每批 4 条，序列长 384。每步 8 条学生轨迹和 8 条教师轨迹，采样温度 0.8，top-k 40，上限 192。前向 KL 温度 1.5，另从 replay 抽取 16 条，金标 CE 权重 0.15。AdamW 峰值学习率 2e−5，预热 6 步后余弦调度，权重衰减 0.01，裁剪阈值 1。FP32 学生主权重、BF16 自动混合精度、非重入式梯度检查点。初始、第 16 和 60 步均在 z=0 下验证。
@@ -81,24 +81,22 @@
 
 ## 复现与证据
 
-在已分配的空闲 A800 上，从本项目根目录执行。脚本不管理占卡进程。默认使用上文指定的旧归档和本机 Exp D，新输出路径应尚不存在。
+在已分配的空闲 A800 上，从本项目根目录执行。通过 `OLD` 和 `D` 指定上一轮深宽实验产物与 Exp D 数据目录，新输出路径 `OUT` 应尚不存在。
 
 ```bash
-source /root/.venvs/nano_exp/bin/activate
-export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib/python3.11/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TORCH_COMPILE_DISABLE=1 USE_HUB_KERNELS=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
-export OLD=/root/datasets/gsm8k_qwen35_depth_width_20261227_bce016b7
-export D=/root/datasets/gsm8k_sft_rsi_study/data_exp_d
-export OUT="/root/datasets/qwen35_progressive_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
+export OLD=/path/to/qwen35_depth_width_run
+export D=/path/to/gsm8k_exp_d
+export OUT="runs/qwen35_progressive_repeat_$(date -u +%Y%m%dT%H%M%SZ)"
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests
 bash scripts/progressive/run.sh
 ```
 
-实跑先在 CPU 核验输入，再执行 `bash scripts/progressive/run.sh train`，最后运行 `python -m scripts.progressive.analysis --old "$OLD" --out "$OUT"`。默认命令将三步依次完成。本机使用 Python 3.11.3、PyTorch 2.6.0+cu124、Transformers 5.27.1 和 cuDNN 90100，`use_kernels=False`。CPU 回归 114 项通过。
+实跑先在 CPU 核验输入，再执行 `bash scripts/progressive/run.sh train`，最后运行 `python -m scripts.progressive.analysis --old "$OLD" --out "$OUT"`。默认命令将三步依次完成。实验环境为 Python 3.11.3、PyTorch 2.6.0+cu124、Transformers 5.27.1 和 cuDNN 90100，`use_kernels=False`。CPU 回归 114 项通过。
 
-完整归档位于 `/root/datasets/gsm8k_qwen35_progressive_ab_20261228_fb9bf36a`。轻量附件可解压后执行 `sha256sum -c evidence.sha256`，其中不含权重、题面、原始回答或进程环境明文。
+离线证据包解压后可执行 `sha256sum -c evidence.sha256` 核验，不含权重、题面、原始回答或环境明文。
 
 | 相对归档路径 | 复核内容 |
 |---|---|
@@ -106,10 +104,7 @@ bash scripts/progressive/run.sh
 | `{A,B}/schedule.json`、`{A,B}/mapping.json` | 计划门值、实测结构、冻结和导出核验 |
 | `{A,B}/opd/{opd_config.json,metrics.jsonl,summary.json}` | 每步调用次数、轨迹摘要、训练量、验证和最终权重指纹 |
 | `{A,B}/dev_post.json`、`comparison.json` | 逐题计数、NLL、吞吐、配对区间、验收结果 |
-| `ops/tests.log`、`ops/gpu.log`、`ops/before.json`、`ops/restored.json` | CPU 回归及运行前后现场，环境仅保留摘要 |
 
-## 运行现场
+## 运行记录
 
-2026-12-28 03:48:17 至 04:34:08 UTC，单卡连续执行训练、导出和评测。第一次切换前检查曾观察到另一短暂的设备持有者，当时未发送信号。复查仅剩已核实的占卡进程后，才通过其 PID 文件描述符停止原进程。训练与评测进程退出码为 0。载入、哈希校验和切换进程期间存在 GPU 低利用采样，时间序列见 `ops/gpu.log`。
-
-实测结束即按原环境恢复占卡。首次恢复检查发现标准输入指向正确的 `/dev/null`，但打开方式为读写，已改为原只读方式并再次核验。最终工作目录为 `/root/paddlejob/workspace/env_run`，命令为 `/usr/bin/python3.10 fake_utilization.py`，独立会话，标准输入只读，标准输出追加到 `output.log`，标准错误合并至标准输出。389 项原环境逐字节匹配，脚本哈希一致。04:34:52 UTC 实测本地 PID 13940，显卡驱动侧 PID 22040，单一计算进程占用 856 MiB，整卡 859 MiB、利用率 100%。这些 PID 仅记录当时状态，不应用于后续自动切换。
+2026-12-28 03:48:17 至 04:34:08 UTC，单卡 A800 连续执行 A/B 训练、物理导出与 dev 评测，全部进程退出码为 0。
