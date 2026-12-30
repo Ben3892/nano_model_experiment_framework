@@ -25,6 +25,20 @@ from scripts.exp_e.e3_prefix_probe import (
     select_e3_questions,
     strip_final_answer,
 )
+from scripts.exp_e.e4_routing import (
+    ARM_KEYS_MAIN,
+    TIER_BOUNDARY,
+    TIER_STABLE,
+    TIER_UNSOLVED,
+    analyze_e4_experiment,
+    build_e4_routed_datasets,
+    classify_student_mastery_tiers,
+    compute_equal_gpu_time_steps,
+    estimate_pure_seconds_per_step,
+    evaluate_e4_gates,
+    stratified_deterministic_downsample,
+    sync_e4_contrasts_bootstrap,
+)
 from scripts.exp_e.eval_suite import (
     _guard_not_locked_confirm,
     e1_decomposition,
@@ -436,14 +450,15 @@ class E1E2E3Tests(unittest.TestCase):
     def test_pure_pytorch_ci_imports_without_transformers_or_safetensors(self):
         code = (
             "import sys\n"
-            "sys.modules['transformers'] = None\n"
-            "sys.modules['safetensors'] = None\n"
+            "for mod in ('transformers', 'safetensors', 'datasets', 'pyarrow'):\n"
+            "    sys.modules[mod] = None\n"
             "import src.models.qwen35_ridge\n"
             "import scripts.exp_e.prepare\n"
             "import scripts.exp_e.eval_suite\n"
             "import scripts.exp_e.ridge_screen\n"
             "import scripts.exp_e.e2_crossover\n"
             "import scripts.exp_e.e3_prefix_probe\n"
+            "import scripts.exp_e.e4_routing\n"
             "print('OK')\n"
         )
         proc = subprocess.run(
@@ -454,6 +469,355 @@ class E1E2E3Tests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"Pure-Torch import failed:\n{proc.stderr}")
         self.assertIn("OK", proc.stdout)
+
+
+class E4RoutingTests(unittest.TestCase):
+    def test_e4_tier_classification_and_stratified_downsampling(self):
+        qs = [
+            {"id": f"r-{i:02d}", "family": "rollout_simple" if i % 2 == 0 else "rollout_complex"}
+            for i in range(30)
+        ]
+        # 10 unsolved (0/6), 10 boundary (1-4/6), 10 stable (5-6/6)
+        hit_counts = [0] * 10 + [1, 2, 3, 4, 1, 2, 3, 4, 2, 3] + [5, 6] * 5
+        rollouts = []
+        for q, h in zip(qs, hit_counts, strict=True):
+            for s in range(6):
+                rollouts.append({
+                    "id": q["id"],
+                    "sample": s,
+                    "response": "ok\n#### 1" if s < h else "bad\n#### 0",
+                    "result": "correct" if s < h else "wrong",
+                })
+
+        tiers = classify_student_mastery_tiers(qs, rollouts, repeats=6)
+        self.assertEqual(tiers["tier_counts"], {TIER_UNSOLVED: 10, TIER_BOUNDARY: 10, TIER_STABLE: 10})
+
+        fam_by_id = {q["id"]: q["family"] for q in qs}
+        stable_ids = tiers["ids_by_tier"][TIER_STABLE]
+        kept = stratified_deterministic_downsample(stable_ids, fam_by_id, keep_rate=0.10, seed=42)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(
+            kept,
+            stratified_deterministic_downsample(stable_ids, fam_by_id, keep_rate=0.10, seed=42),
+        )
+
+        # 20 stable questions (10 simple, 10 complex) -> 10% keeps 2 (1 simple, 1 complex).
+        stable20 = [f"s-{i:02d}" for i in range(20)]
+        fam20 = {qid: ("simple" if i < 10 else "complex") for i, qid in enumerate(stable20)}
+        kept20 = stratified_deterministic_downsample(stable20, fam20, keep_rate=0.10, seed=42)
+        self.assertEqual(len(kept20), 2)
+        self.assertEqual({fam20[qid] for qid in kept20}, {"simple", "complex"})
+
+        # Missing sample triggers strict error.
+        with self.assertRaisesRegex(ValueError, "expected exactly 6 rollouts"):
+            classify_student_mastery_tiers(qs, rollouts[:-1], repeats=6)
+
+    def test_e4_build_routed_datasets_exact_quotas_and_non_degenerate_random_matched(self):
+        # 50 questions: 20 in 0/6, 10 in 1-4/6, 20 in 5-6/6
+        qs = [
+            {
+                "id": f"r-{i:02d}",
+                "family": "rollout_simple" if i % 2 == 0 else "rollout_complex",
+                "prompt": f"Solve problem {i}?",
+                "answer": str(i),
+            }
+            for i in range(50)
+        ]
+        replay = [
+            {
+                "id": f"rep-{i:02d}",
+                "family": "replay_simple",
+                "prompt": f"Gold problem {i}?",
+                "answer": str(i),
+                "response": f"gold step one two three {i}\n#### {i}",
+            }
+            for i in range(20)
+        ]
+        monitor = replay[:4]
+
+        student_rollouts = []
+        teacher_rollouts = []
+        for i, q in enumerate(qs):
+            if i < 20:
+                s_hits = 0
+            elif i < 30:
+                s_hits = 2
+            else:
+                s_hits = 6
+            for s in range(6):
+                student_rollouts.append({
+                    "id": q["id"],
+                    "sample": s,
+                    "response": f"student cot {i} v{s}\n#### {i}" if s < s_hits else "wrong\n#### -1",
+                    "result": "correct" if s < s_hits else "wrong",
+                })
+            # Teacher rescues 14/20 of 0/6 (i=0..13), fails on i=14..19 (both zero),
+            # and solves all 1-6/6 (i=20..49). Inject one overlength sample on i=0 sample 0.
+            t_ok = (i < 14) or (i >= 20)
+            for s in range(3):
+                if i == 0 and s == 0:
+                    resp = ("overflow " * 60) + f"\n#### {i}"
+                else:
+                    resp = f"teacher cot {i} v{s}\n#### {i}"
+                teacher_rollouts.append({
+                    "id": q["id"],
+                    "sample": s,
+                    "response": resp if t_ok else "t_wrong\n#### -1",
+                    "result": "correct" if t_ok else "wrong",
+                })
+
+        tok_resp = lambda text: len(text.split()) + 1
+        tok_prompt = lambda text: len(text.split()) + 4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = build_e4_routed_datasets(
+                rollout_questions=qs,
+                replay_questions=replay,
+                monitor_questions=monitor,
+                student_rollouts=student_rollouts,
+                teacher_rollouts=teacher_rollouts,
+                output_dir=out_dir,
+                token_counter=tok_resp,
+                prompt_token_counter=tok_prompt,
+                seq_len=32,
+                replay_fraction=0.4,
+                stable_keep_rate=0.10,
+                routing_seed=42,
+                random_matched_seeds=(42, 43, 44),
+            )
+            self.assertEqual(manifest["student_tiers"]["tier_counts"], {"0/6": 20, "1-4/6": 10, "5-6/6": 20})
+            self.assertEqual(manifest["teacher_probe"]["tier0_teacher_rescued"], 14)
+            self.assertEqual(manifest["teacher_probe"]["tier0_both_unsolved_skipped"], 6)
+            self.assertEqual(manifest["teacher_probe"]["teacher_filter_stats"]["overlength_correct_dropped"], 1)
+            self.assertLessEqual(manifest["stable_keep_actual_rate"], 0.10)
+
+            a1 = manifest["arms"]["arm1_baseline_fixed"]
+            a3 = manifest["arms"]["arm3_student_only"]
+            a4 = manifest["arms"]["arm4_student_teacher"]
+            self.assertEqual((a1["student_examples"], a1["teacher_examples"]), (30, 0))
+            self.assertEqual((a3["student_examples"], a3["teacher_examples"]), (12, 0))
+            self.assertEqual((a4["student_examples"], a4["teacher_examples"]), (12, 14))
+            self.assertEqual(a4["tier_by_source"]["0/6"], {"student": 0, "teacher": 14})
+            self.assertEqual(a4["tier_by_source"]["1-4/6"], {"student": 10, "teacher": 0})
+            self.assertEqual(a4["tier_by_source"]["5-6/6"], {"student": 2, "teacher": 0})
+            self.assertAlmostEqual(a4["actual_replay_fraction"], 0.4, delta=0.05)
+
+            for s in ("42", "43", "44"):
+                a2 = manifest["arms"]["arm2_random_matched_by_seed"][s]
+                self.assertEqual(a2["teacher_examples"], a4["teacher_examples"])
+                self.assertEqual(a2["student_examples"], a4["student_examples"])
+                self.assertEqual(a2["unique_fresh_prompts"], a4["unique_fresh_prompts"])
+                self.assertTrue(a2["randomization_audit"]["non_degenerate_teacher_swap"])
+                self.assertGreater(a2["randomization_audit"]["teacher_demos_diverted_to_student_solvable"], 0)
+                self.assertGreater(a2["randomization_audit"]["tier56_total_retained"], 2)
+
+            with self.assertRaisesRegex(ValueError, "<= 10%"):
+                build_e4_routed_datasets(
+                    rollout_questions=qs,
+                    replay_questions=replay,
+                    monitor_questions=monitor,
+                    student_rollouts=student_rollouts,
+                    teacher_rollouts=teacher_rollouts,
+                    output_dir=out_dir / "bad",
+                    token_counter=tok_resp,
+                    stable_keep_rate=0.25,
+                )
+
+    def test_e4_equal_gpu_time_budget_and_marginal_step_estimator(self):
+        # True model: C_fixed = 16.0s, t_pure = 1.5s/step -> 1 step = 17.5s, 40 steps = 76.0s
+        est = estimate_pure_seconds_per_step(
+            steps_short=1, elapsed_short=17.5, steps_long=40, elapsed_long=76.0
+        )
+        self.assertAlmostEqual(est["marginal_seconds_per_step"], 1.5, places=6)
+        self.assertAlmostEqual(est["estimated_fixed_overhead_seconds"], 16.0, places=4)
+        self.assertFalse(est["used_fallback_average"])
+
+        plan = compute_equal_gpu_time_steps(
+            n_base_steps=40,
+            teacher_probe_seconds=120.0,
+            seconds_per_step=est["marginal_seconds_per_step"],
+            safety_factor=1.05,
+        )
+        # ceil(120 * 1.05 / 1.5) = 84 -> N_eqtime = 124
+        self.assertEqual(plan["delta_steps"], 84)
+        self.assertEqual(plan["n_equal_time_steps"], 124)
+        t_arm4 = 264.8 + 120.0 + (16.0 + 40 * 1.5)
+        t_arm1 = 264.8 + 0.0 + (16.0 + plan["n_equal_time_steps"] * 1.5)
+        self.assertGreaterEqual(t_arm1, t_arm4)
+
+    def test_e4_analyze_end_to_end_and_gate_verdicts(self):
+        qs = [
+            {
+                "id": f"d-{i:02d}",
+                "family": "dev_v2_simple" if i < 10 else "dev_v2_complex",
+                "prompt": f"Q{i}?",
+                "answer": str(i),
+            }
+            for i in range(20)
+        ]
+
+        def _write_eval_artifacts(res_dir: Path, tag: str, split_sha: str, hits_per_q: list[int]):
+            samples = []
+            scores = []
+            g_scores = []
+            for q, h in zip(qs, hits_per_q, strict=True):
+                for s in range(6):
+                    samples.append({
+                        "id": q["id"],
+                        "family": q["family"],
+                        "sample": s,
+                        "response": "ok" if s < h else "bad",
+                        "generated_tokens": 60,
+                        "ended": True,
+                        "result": "correct" if s < h else "wrong",
+                    })
+                scores.append({
+                    "id": q["id"], "family": q["family"], "correct": h, "samples": 6,
+                    "no_eos": 0, "unparseable": 0, "too_long": 0, "wrong": 6 - h,
+                    "tokens": 360, "nll_sum": 40.0 - 0.5 * h, "gold_tokens": 50,
+                })
+                g_scores.append({
+                    "id": q["id"], "family": q["family"], "correct": int(h >= 3), "samples": 1,
+                })
+            samples_path = res_dir / f"dev_v2_{tag}.sampled.samples.jsonl"
+            _write_jsonl(samples_path, samples)
+            doc = {
+                "split_sha256": split_sha,
+                "gold_nll": sum(s["nll_sum"] for s in scores) / sum(s["gold_tokens"] for s in scores),
+                "sampled": {
+                    "samples_file": str(samples_path.resolve()),
+                    "metrics": {
+                        "pass@1": sum(hits_per_q) / (6.0 * len(qs)),
+                        "pass@6": sum(h > 0 for h in hits_per_q) / float(len(qs)),
+                    },
+                    "by_family": {},
+                    "counts": {"correct": sum(hits_per_q), "wrong": 6 * len(qs) - sum(hits_per_q)},
+                    "mean_generated_tokens": 60.0,
+                    "scores": scores,
+                },
+                "greedy": {
+                    "metrics": {"pass@1": sum(g["correct"] for g in g_scores) / float(len(qs))},
+                    "scores": g_scores,
+                },
+            }
+            (res_dir / f"dev_v2_{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_path = root / "dev_v2.jsonl"
+            _write_jsonl(dev_path, qs)
+            from src.contracts import file_sha256
+            split_sha = file_sha256(dev_path)
+            res_dir = root / "exp4"
+            res_dir.mkdir()
+
+            s_meta = root / "rollouts_O.meta.json"
+            t_meta = root / "rollouts_teacher_0of6.meta.json"
+            s_meta.write_text(json.dumps({"elapsed_seconds": 260.0, "total_generated_tokens": 400000}))
+            t_meta.write_text(json.dumps({"elapsed_seconds": 120.0, "total_generated_tokens": 100000}))
+
+            _write_eval_artifacts(res_dir, "O", split_sha, [1] * 10 + [0] * 10)
+            arm_hits = {
+                "arm1_eqtime": [2] * 10 + [1] * 10,
+                "arm1_eqstep": [2] * 10 + [1] * 10,
+                "arm2":        [2] * 10 + [2] * 10,
+                "arm3_eqtime": [3] * 10 + [1] * 10,
+                "arm3_eqstep": [3] * 10 + [1] * 10,
+                "arm4":        [5] * 10 + [4] * 10,
+            }
+            arm_train_time = {
+                "arm1_eqtime": (124, 200.0),
+                "arm1_eqstep": (40, 75.0),
+                "arm2": (40, 74.0),
+                "arm3_eqtime": (124, 202.0),
+                "arm3_eqstep": (40, 75.0),
+                "arm4": (40, 75.0),
+            }
+            for seed in (42, 43, 44):
+                for arm in ARM_KEYS_MAIN:
+                    tag = f"{arm}_seed{seed}"
+                    _write_eval_artifacts(res_dir, tag, split_sha, arm_hits[arm])
+                    td = res_dir / "train_logs" / tag
+                    td.mkdir(parents=True)
+                    steps, elapsed = arm_train_time[arm]
+                    (td / "summary.json").write_text(json.dumps({
+                        "steps": steps,
+                        "elapsed_seconds": elapsed,
+                        "train_token_slots": steps * 16 * 384,
+                        "supervised_tokens": steps * 1200,
+                        "peak_memory_mb": 30000.0,
+                    }))
+
+            out = analyze_e4_experiment(
+                dev_v2_path=dev_path,
+                results_dir=res_dir,
+                student_probe_meta_path=s_meta,
+                teacher_probe_meta_path=t_meta,
+                seeds=(42, 43, 44),
+                draws=300,
+            )
+            self.assertEqual(out["p2_1_gates"]["verdict"], "PASS_ARM4_FULL_ROUTING")
+            self.assertEqual(out["p2_1_gates"]["winner"], "arm4_student_teacher")
+            self.assertTrue(out["p2_1_gates"]["arm4_all_primary_gates_passed"])
+            self.assertTrue(out["cost_ledger"]["equal_gpu_time_fairness_audit"]["all_seeds_arm1_eqtime_ge_arm4"])
+            self.assertTrue(out["cost_ledger"]["equal_gpu_time_fairness_audit"]["all_seeds_arm3_eqtime_ge_arm4"])
+            self.assertTrue(all(v["all_identities_verified"] for v in out["e1_decompositions_mean"].values()))
+
+            # Also verify Student-Only winner branch when Arm 3 beats Arm 1 and Arm 4 == Arm 3.
+            def _mk_rows(val: float):
+                return {
+                    f"d-{i:02d}": {
+                        "family": "dev_v2_simple" if i < 10 else "dev_v2_complex",
+                        "pass1": val, "pass_k": val, "greedy": val, "no_eos": 0.0,
+                        "tokens": 60.0, "nll_sum": None, "gold_tokens": 0,
+                    }
+                    for i in range(20)
+                }
+
+            by_seed_a3 = {
+                s: {
+                    "arm1_eqtime": _mk_rows(0.25),
+                    "arm2": _mk_rows(0.26),
+                    "arm3_eqtime": _mk_rows(0.32),
+                    "arm4": _mk_rows(0.32),
+                }
+                for s in (42, 43, 44)
+            }
+            c_a3 = sync_e4_contrasts_bootstrap(
+                by_seed_a3,
+                [
+                    ("arm4_vs_arm1_eqtime", "arm1_eqtime", "arm4"),
+                    ("arm4_vs_arm2", "arm2", "arm4"),
+                    ("arm4_vs_arm3_eqtime", "arm3_eqtime", "arm4"),
+                    ("arm3_eqtime_vs_arm1_eqtime", "arm1_eqtime", "arm3_eqtime"),
+                ],
+                draws=200,
+                seed=42,
+            )
+            g_a3 = evaluate_e4_gates(c_a3)
+            self.assertEqual(g_a3["verdict"], "PASS_ARM3_STUDENT_ONLY")
+            self.assertEqual(g_a3["winner"], "arm3_student_only")
+
+            # Baseline-retained branch when all arms tie.
+            by_seed_tie = {
+                s: {k: _mk_rows(0.28) for k in ("arm1_eqtime", "arm2", "arm3_eqtime", "arm4")}
+                for s in (42, 43, 44)
+            }
+            c_tie = sync_e4_contrasts_bootstrap(
+                by_seed_tie,
+                [
+                    ("arm4_vs_arm1_eqtime", "arm1_eqtime", "arm4"),
+                    ("arm4_vs_arm2", "arm2", "arm4"),
+                    ("arm4_vs_arm3_eqtime", "arm3_eqtime", "arm4"),
+                    ("arm3_eqtime_vs_arm1_eqtime", "arm1_eqtime", "arm3_eqtime"),
+                ],
+                draws=200,
+                seed=42,
+            )
+            g_tie = evaluate_e4_gates(c_tie)
+            self.assertEqual(g_tie["verdict"], "NO_ROUTING_GATE_PASSED_KEEP_BASELINE")
+            self.assertEqual(g_tie["winner"], "arm1_baseline_fixed")
 
 
 if __name__ == "__main__":
