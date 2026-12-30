@@ -39,6 +39,22 @@ from scripts.exp_e.e4_routing import (
     stratified_deterministic_downsample,
     sync_e4_contrasts_bootstrap,
 )
+from scripts.exp_e.e4_v2_synthesis import (
+    analyze_e4_v2_experiment,
+    build_round2_student_dataset,
+    build_v2a_curriculum_datasets,
+    compute_v2a_curriculum_budget,
+    compute_v2b_equal_time_budget,
+    evaluate_v2_win_win_gates,
+    train_in_memory_two_phase_sft,
+)
+from scripts.exp_e.p2_2_confirm import (
+    analyze_confirm_results,
+    create_final_lock,
+    run_locked_confirm_eval,
+    verify_confirm_seal,
+    verify_final_lock,
+)
 from scripts.exp_e.eval_suite import (
     _guard_not_locked_confirm,
     e1_decomposition,
@@ -459,6 +475,8 @@ class E1E2E3Tests(unittest.TestCase):
             "import scripts.exp_e.e2_crossover\n"
             "import scripts.exp_e.e3_prefix_probe\n"
             "import scripts.exp_e.e4_routing\n"
+            "import scripts.exp_e.e4_v2_synthesis\n"
+            "import scripts.exp_e.p2_2_confirm\n"
             "print('OK')\n"
         )
         proc = subprocess.run(
@@ -818,6 +836,611 @@ class E4RoutingTests(unittest.TestCase):
             g_tie = evaluate_e4_gates(c_tie)
             self.assertEqual(g_tie["verdict"], "NO_ROUTING_GATE_PASSED_KEEP_BASELINE")
             self.assertEqual(g_tie["winner"], "arm1_baseline_fixed")
+
+
+class E4v2SynthesisAndConfirmTests(unittest.TestCase):
+    def test_v2a_curriculum_datasets_and_equal_time_budget_planner(self):
+        qs = [
+            {
+                "id": f"r-{i:02d}",
+                "family": "rollout_simple" if i % 2 == 0 else "rollout_complex",
+                "prompt": f"Solve problem {i}?",
+                "answer": str(i),
+            }
+            for i in range(40)
+        ]
+        replay = [
+            {
+                "id": f"rep-{i:02d}",
+                "family": "replay_simple",
+                "prompt": f"Gold problem {i}?",
+                "answer": str(i),
+                "response": f"gold step one two {i}\n#### {i}",
+            }
+            for i in range(16)
+        ]
+        monitor = replay[:4]
+
+        # 20 unsolved (0/6), 10 boundary (1-4/6), 10 stable (5-6/6)
+        student_rollouts = []
+        teacher_k1_rollouts = []
+        for i, q in enumerate(qs):
+            s_hits = 0 if i < 20 else (2 if i < 30 else 6)
+            for s in range(6):
+                student_rollouts.append({
+                    "id": q["id"],
+                    "sample": s,
+                    "response": f"stu {i} v{s}\n#### {i}" if s < s_hits else "bad\n#### -1",
+                    "result": "correct" if s < s_hits else "wrong",
+                })
+            if i < 20:
+                t_ok = i < 9  # k=1 greedy rescues 9/20 of 0/6
+                teacher_k1_rollouts.append({
+                    "id": q["id"],
+                    "sample": 0,
+                    "response": f"teacher greedy {i}\n#### {i}" if t_ok else "bad\n#### -1",
+                    "result": "correct" if t_ok else "wrong",
+                })
+
+        tok_resp = lambda t: len(t.split()) + 1
+        tok_prompt = lambda t: len(t.split()) + 4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            m = build_v2a_curriculum_datasets(
+                rollout_questions=qs,
+                replay_questions=replay,
+                monitor_questions=monitor,
+                student_rollouts=student_rollouts,
+                teacher_k1_rollouts=teacher_k1_rollouts,
+                output_dir=Path(tmp),
+                token_counter=tok_resp,
+                prompt_token_counter=tok_prompt,
+                seq_len=64,
+                replay_fraction=0.4,
+                stable_keep_rate=0.10,
+                routing_seed=42,
+            )
+            self.assertEqual(m["teacher_k1_probe"]["tier0_teacher_k1_rescued"], 9)
+            self.assertEqual(m["teacher_k1_probe"]["tier0_unrescued_skipped"], 11)
+            self.assertEqual(m["phase1"]["teacher_examples"], 9)
+            self.assertEqual(m["phase1"]["student_examples"], 11)  # 10 boundary + 1 stable
+            self.assertEqual(m["phase2"]["teacher_examples"], 0)
+            self.assertEqual(m["phase2"]["student_examples"], 11)
+            self.assertLessEqual(m["stable_keep_actual_rate"], 0.10)
+
+        plan = compute_v2a_curriculum_budget(
+            target_total_seconds=531.95,
+            student_probe_seconds=264.847,
+            teacher_k1_probe_seconds=55.0,
+            fixed_overhead_seconds=36.6065,
+            marginal_seconds_per_step=0.778469,
+            safety_buffer_seconds=10.0,
+            phase1_fraction=0.55,
+            max_total_steps=210,
+        )
+        self.assertEqual(plan["phase1_steps"] + plan["phase2_steps"], plan["total_steps"])
+        self.assertLessEqual(plan["estimated_total_seconds"], 531.95 - 10.0 + 1e-6)
+        self.assertGreaterEqual(plan["total_steps"], 180)
+        self.assertLessEqual(plan["total_steps"], 210)
+
+    def test_v2b_round2_internalization_audit_and_equal_time_budget(self):
+        qs = [
+            {
+                "id": f"r-{i:02d}",
+                "family": "rollout_simple" if i % 2 == 0 else "rollout_complex",
+                "prompt": f"Q{i}?",
+                "answer": str(i),
+            }
+            for i in range(30)
+        ]
+        replay = [
+            {
+                "id": f"rep-{i:02d}",
+                "family": "replay_simple",
+                "prompt": f"G{i}?",
+                "answer": str(i),
+                "response": f"gold cot {i}\n#### {i}",
+            }
+            for i in range(12)
+        ]
+        # R0: i=0..14 are 0/6 (15 items); i=15..24 are 1-4/6 (10); i=25..29 are 5-6/6 (5).
+        # Teacher rescues i=0..9 (10 of the 15 0/6 items); i=10..14 are doubly unsolved (5).
+        # After R1: student internalizes 7/10 teacher-rescued (i=0..5 -> 2/6, i=6 -> 5/6)
+        #           and cracks 1/5 doubly-unsolved (i=10 -> 1/6); keeps i=15..29 (i=20..29 -> 6/6).
+        r0_roll, r1_roll, t_roll = [], [], []
+        for i, q in enumerate(qs):
+            h0 = 0 if i < 15 else (2 if i < 25 else 6)
+            if i < 6:
+                h1 = 2
+            elif i == 6:
+                h1 = 5
+            elif i == 10:
+                h1 = 1
+            elif i < 15:
+                h1 = 0
+            elif i < 20:
+                h1 = 3
+            else:
+                h1 = 6
+            for s in range(6):
+                r0_roll.append({
+                    "id": q["id"], "sample": s,
+                    "response": f"r0 {i}\n#### {i}" if s < h0 else "x\n#### -1",
+                    "result": "correct" if s < h0 else "wrong",
+                })
+                r1_roll.append({
+                    "id": q["id"], "sample": s,
+                    "response": f"r1 {i}\n#### {i}" if s < h1 else "x\n#### -1",
+                    "result": "correct" if s < h1 else "wrong",
+                })
+            if i < 15:
+                t_ok = i < 10
+                t_roll.append({
+                    "id": q["id"], "sample": 0,
+                    "response": f"t {i}\n#### {i}" if t_ok else "x\n#### -1",
+                    "result": "correct" if t_ok else "wrong",
+                })
+
+        tok_resp = lambda t: len(t.split()) + 1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m_routed = build_round2_student_dataset(
+                rollout_questions=qs,
+                replay_questions=replay,
+                r0_student_rollouts=r0_roll,
+                r1_student_rollouts=r1_roll,
+                r0_teacher_rollouts=t_roll,
+                output_jsonl=root / "r2_routed.jsonl",
+                manifest_json=root / "r2_routed.manifest.json",
+                mode="student_routed",
+                token_counter=tok_resp,
+                replay_fraction=0.4,
+                stable_keep_rate=0.10,
+                routing_seed=42,
+            )
+            audit = m_routed["internalization_audit"]
+            self.assertEqual(audit["r0_0of6_total"], 15)
+            self.assertEqual(audit["r0_0of6_now_solved_by_student"], 8)
+            tb = audit["teacher_rescued_breakdown"]
+            self.assertEqual(tb["teacher_rescued_0of6_total"], 10)
+            self.assertEqual(tb["teacher_rescued_now_solved_by_student"], 7)
+            self.assertEqual(tb["teacher_rescued_now_boundary_1to4"], 6)
+            self.assertEqual(tb["teacher_rescued_now_stable_5to6"], 1)
+            self.assertEqual(tb["doubly_unsolved_0of6_total"], 5)
+            self.assertEqual(tb["doubly_unsolved_now_cracked_by_student"], 1)
+            self.assertEqual(m_routed["dataset_stats"]["teacher_examples"], 0)
+            # 11 stable (i=6 and i=20..29) -> 10% keeps 1; boundary = 6 + 1 + 5 = 12 -> 13 fresh student
+            self.assertEqual(m_routed["dataset_stats"]["student_examples"], 13)
+
+            m_fixed = build_round2_student_dataset(
+                rollout_questions=qs,
+                replay_questions=replay,
+                r0_student_rollouts=r0_roll,
+                r1_student_rollouts=r1_roll,
+                output_jsonl=root / "r2_fixed.jsonl",
+                manifest_json=root / "r2_fixed.manifest.json",
+                mode="baseline_fixed",
+                token_counter=tok_resp,
+                replay_fraction=0.4,
+                routing_seed=42,
+            )
+            self.assertEqual(m_fixed["dataset_stats"]["student_examples"], 23)
+            self.assertEqual(m_fixed["dataset_stats"]["teacher_examples"], 0)
+
+        # Verify dynamic Round-2 equal-GPU-time budget catches faster Arm 1 reroll.
+        bp_nom = compute_v2b_equal_time_budget(
+            n_r1_v2b=100, n_r2_v2b=100, teacher_probe_seconds=165.038,
+            marginal_seconds_per_step=0.778469, fixed_overhead_seconds=36.6065,
+            safety_factor=1.05,
+        )
+        self.assertEqual(bp_nom["n_r1_arm1"], 212)
+        self.assertEqual(bp_nom["n_r2_arm1"], 211)
+        self.assertFalse(bp_nom["dynamic_reroll_adjustment_applied"])
+
+        bp_dyn = compute_v2b_equal_time_budget(
+            n_r1_v2b=100, n_r2_v2b=100, teacher_probe_seconds=165.038,
+            marginal_seconds_per_step=0.778469, fixed_overhead_seconds=36.6065,
+            safety_factor=1.05,
+            v2b_max_total_seconds=910.0,
+            arm1_elapsed_before_r2_seconds=690.0,
+            r2_safety_buffer_seconds=20.0,
+        )
+        self.assertTrue(bp_dyn["dynamic_reroll_adjustment_applied"])
+        self.assertGreater(bp_dyn["n_r2_arm1"], bp_nom["n_r2_arm1"])
+        est_arm1_total = 690.0 + 36.6065 + bp_dyn["n_r2_arm1"] * 0.778469
+        self.assertGreaterEqual(est_arm1_total, 910.0 + 20.0 - 1e-6)
+
+    def test_in_memory_two_phase_curriculum_sft_dense_cpu(self):
+        from src.models.dense_model import DenseGPT, DenseGPTConfig
+        from src.experiment_data import VOCAB_SIZE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DenseGPTConfig(
+                vocab_size=VOCAB_SIZE, max_seq_len=64, num_layers=1,
+                hidden_size=32, intermediate_size=64, num_heads=2,
+            )
+            torch.manual_seed(7)
+            model = DenseGPT(cfg)
+            init_ckpt = root / "init.pt"
+            torch.save({
+                "arch": "dense",
+                "stage": "sft",
+                "step": 0,
+                "model_config": {
+                    "vocab_size": cfg.vocab_size, "max_seq_len": cfg.max_seq_len,
+                    "num_layers": cfg.num_layers, "hidden_size": cfg.hidden_size,
+                    "intermediate_size": cfg.intermediate_size, "num_heads": cfg.num_heads,
+                },
+                "model": model.state_dict(),
+            }, init_ckpt)
+
+            p1 = root / "p1.jsonl"
+            p2 = root / "p2.jsonl"
+            val = root / "val.jsonl"
+            _write_jsonl(p1, [{"prompt": f"p1 q {i}", "response": f"ans {i}"} for i in range(8)])
+            _write_jsonl(p2, [{"prompt": f"p2 q {i}", "response": f"short {i}"} for i in range(8)])
+            _write_jsonl(val, [{"prompt": f"val q {i}", "response": f"v {i}"} for i in range(4)])
+
+            s1 = train_in_memory_two_phase_sft(
+                arch="dense",
+                init_from=init_ckpt,
+                phase1_data=p1,
+                phase2_data=p2,
+                valid_data=val,
+                output_dir=root / "run1",
+                phase1_steps=3,
+                phase2_steps=2,
+                seq_len=64,
+                batch_size=2,
+                grad_accum_steps=1,
+                lr=1e-3,
+                lr_schedule="cosine",
+                warmup_steps=1,
+                eval_batches=0,
+                seed=42,
+                device="cpu",
+                amp="none",
+            )
+            self.assertEqual(s1["steps"], 5)
+            self.assertEqual(s1["phase1_steps"], 3)
+            self.assertEqual(s1["phase2_steps"], 2)
+            self.assertGreater(s1["phase1_supervised_tokens"], 0)
+            self.assertGreater(s1["phase2_supervised_tokens"], 0)
+            self.assertEqual(
+                s1["supervised_tokens"],
+                s1["phase1_supervised_tokens"] + s1["phase2_supervised_tokens"],
+            )
+            self.assertIsNotNone(s1["phase1_end_valid_loss"])
+            metrics_rows = [
+                json.loads(line)
+                for line in (root / "run1" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            train_phases = [r["phase"] for r in metrics_rows if r["split"] == "train"]
+            self.assertEqual(train_phases, [1, 1, 1, 2, 2])
+            valid_steps = [r["step"] for r in metrics_rows if r["split"] == "valid"]
+            self.assertEqual(valid_steps, [0, 3, 5])
+
+            # Deterministic reproducibility with identical seed.
+            s2 = train_in_memory_two_phase_sft(
+                arch="dense",
+                init_from=init_ckpt,
+                phase1_data=p1,
+                phase2_data=p2,
+                valid_data=val,
+                output_dir=root / "run2",
+                phase1_steps=3,
+                phase2_steps=2,
+                seq_len=64,
+                batch_size=2,
+                grad_accum_steps=1,
+                lr=1e-3,
+                lr_schedule="cosine",
+                warmup_steps=1,
+                eval_batches=0,
+                seed=42,
+                device="cpu",
+                amp="none",
+            )
+            self.assertAlmostEqual(s1["valid_loss"], s2["valid_loss"], places=6)
+
+    def test_in_memory_two_phase_curriculum_sft_tiny_hf(self):
+        try:
+            from tests.test_hf_qwen35 import _HAS_TRANSFORMERS, _create_tiny_qwen35_fixture
+        except ImportError:
+            from test_hf_qwen35 import _HAS_TRANSFORMERS, _create_tiny_qwen35_fixture
+        if not _HAS_TRANSFORMERS:
+            self.skipTest("Requires Transformers")
+        from src.models.hf_model import is_hf_checkpoint_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = _create_tiny_qwen35_fixture(root / "tiny")
+            p1 = root / "p1.jsonl"
+            p2 = root / "p2.jsonl"
+            val = root / "val.jsonl"
+            _write_jsonl(p1, [{"prompt": f"Solve {i}+1", "response": f"{i}+1={i+1}\n#### {i+1}"} for i in range(6)])
+            _write_jsonl(p2, [{"prompt": f"Solve {i}+2", "response": f"{i}+2={i+2}\n#### {i+2}"} for i in range(6)])
+            _write_jsonl(val, [{"prompt": f"Val {i}+3", "response": f"{i}+3={i+3}\n#### {i+3}"} for i in range(4)])
+
+            summary = train_in_memory_two_phase_sft(
+                arch="hf",
+                init_from=ckpt,
+                phase1_data=p1,
+                phase2_data=p2,
+                valid_data=val,
+                output_dir=root / "hf_run",
+                phase1_steps=2,
+                phase2_steps=2,
+                seq_len=64,
+                batch_size=2,
+                grad_accum_steps=1,
+                lr=1e-4,
+                lr_schedule="cosine",
+                warmup_steps=1,
+                eval_batches=0,
+                seed=42,
+                device="cpu",
+                amp="none",
+            )
+            self.assertEqual(summary["steps"], 4)
+            self.assertEqual(summary["phase1_steps"], 2)
+            self.assertEqual(summary["phase2_steps"], 2)
+            self.assertTrue(is_hf_checkpoint_dir(Path(summary["checkpoint"])))
+            self.assertIsNotNone(summary["phase1_end_valid_loss"])
+
+    def test_e4_v2_analyze_win_win_gates_and_p2_2_confirm_lock_protocol(self):
+        from src.contracts import file_sha256
+
+        qs = [
+            {
+                "id": f"c-{i:02d}",
+                "family": "confirm_v2_simple" if i < 10 else "confirm_v2_complex",
+                "prompt": f"Confirm Q{i}?",
+                "answer": str(i),
+            }
+            for i in range(20)
+        ]
+
+        def _write_eval(out_dir: Path, prefix: str, split_sha: str, ckpt_sha: str, hits: list[int]):
+            samples, scores, g_scores = [], [], []
+            for q, h in zip(qs, hits, strict=True):
+                for s in range(6):
+                    samples.append({
+                        "id": q["id"], "family": q["family"], "sample": s,
+                        "response": "ok" if s < h else "bad",
+                        "generated_tokens": 60, "ended": True,
+                        "result": "correct" if s < h else "wrong",
+                    })
+                scores.append({
+                    "id": q["id"], "family": q["family"], "correct": h, "samples": 6,
+                    "no_eos": 0, "unparseable": 0, "too_long": 0, "wrong": 6 - h,
+                    "tokens": 360, "nll_sum": 40.0 - 0.5 * h, "gold_tokens": 50,
+                })
+                g_scores.append({
+                    "id": q["id"], "family": q["family"], "correct": int(h >= 3), "samples": 1,
+                })
+            sp = out_dir / f"{prefix}.sampled.samples.jsonl"
+            _write_jsonl(sp, samples)
+            doc = {
+                "checkpoint_sha256": ckpt_sha,
+                "split_sha256": split_sha,
+                "gold_nll": sum(s["nll_sum"] for s in scores) / sum(s["gold_tokens"] for s in scores),
+                "sampled": {
+                    "samples_file": str(sp.resolve()),
+                    "metrics": {
+                        "pass@1": sum(hits) / (6.0 * len(qs)),
+                        "pass@6": sum(h > 0 for h in hits) / float(len(qs)),
+                    },
+                    "by_family": {
+                        "confirm_v2_simple": {
+                            "pass@1": sum(hits[:10]) / 60.0,
+                            "pass@6": sum(h > 0 for h in hits[:10]) / 10.0,
+                        },
+                        "confirm_v2_complex": {
+                            "pass@1": sum(hits[10:]) / 60.0,
+                            "pass@6": sum(h > 0 for h in hits[10:]) / 10.0,
+                        },
+                    },
+                    "counts": {"correct": sum(hits), "wrong": 6 * len(qs) - sum(hits)},
+                    "mean_generated_tokens": 60.0,
+                    "scores": scores,
+                },
+                "greedy": {
+                    "metrics": {"pass@1": sum(g["correct"] for g in g_scores) / float(len(qs))},
+                    "scores": g_scores,
+                },
+            }
+            (out_dir / f"{prefix}.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_path = root / "dev_v2.jsonl"
+            confirm_path = root / "confirm_v2.jsonl"
+            _write_jsonl(dev_path, qs)
+            _write_jsonl(confirm_path, qs)
+            dev_sha = file_sha256(dev_path)
+            confirm_sha = file_sha256(confirm_path)
+
+            # Verify seal fails when writable (0644), succeeds when 0444.
+            with self.assertRaises(PermissionError):
+                verify_confirm_seal(confirm_path, confirm_sha)
+            os.chmod(confirm_path, 0o444)
+            try:
+                seal = verify_confirm_seal(confirm_path, confirm_sha)
+                self.assertTrue(seal["verified"])
+                with self.assertRaises(ValueError):
+                    verify_confirm_seal(confirm_path, "0" * 64)
+
+                # Test E4-v2 dev_v2 analysis & Win-Win gates.
+                v1_dir = root / "v1"
+                v2_dir = root / "v2"
+                v1_dir.mkdir()
+                v2_dir.mkdir()
+                s_meta = root / "s.meta.json"
+                t3_meta = root / "t3.meta.json"
+                t1_meta = root / "t1.meta.json"
+                s_meta.write_text(json.dumps({"elapsed_seconds": 265.0}))
+                t3_meta.write_text(json.dumps({"elapsed_seconds": 165.0}))
+                t1_meta.write_text(json.dumps({"elapsed_seconds": 55.0}))
+
+                _write_eval(v1_dir, "dev_v2_O", dev_sha, "sha_o", [1] * 10 + [0] * 10)
+                v1_hits = {
+                    "arm1_eqtime": [2] * 10 + [0] * 10,
+                    "arm3_eqtime": [3] * 10 + [0] * 10,
+                    "arm4":        [2] * 10 + [1] * 10,
+                }
+                v2_hits = {
+                    "e4_v2a":          [4] * 10 + [2] * 10,
+                    "e4_v2b":          [5] * 10 + [3] * 10,
+                    "arm1_v2b_eqtime": [3] * 10 + [1] * 10,
+                }
+                for seed in (42, 43, 44):
+                    for arm, h in v1_hits.items():
+                        _write_eval(v1_dir, f"dev_v2_{arm}_seed{seed}", dev_sha, f"sha_{arm}_{seed}", h)
+                        td = v1_dir / "train_logs" / f"{arm}_seed{seed}"
+                        td.mkdir(parents=True)
+                        el = 270.0 if arm != "arm4" else 69.0
+                        st = 263 if arm != "arm4" else 40
+                        (td / "summary.json").write_text(json.dumps({
+                            "steps": st, "elapsed_seconds": el,
+                            "supervised_tokens": st * 1000, "train_token_slots": st * 6144,
+                        }))
+                    for arm, h in v2_hits.items():
+                        _write_eval(v2_dir, f"dev_v2_{arm}_seed{seed}", dev_sha, f"sha_{arm}_{seed}", h)
+                    # E4-v2A train log: total = 265 + 55 + 190 = 510 <= 535 (Arm 3 eqtime)
+                    td_a = v2_dir / "train_logs" / f"e4_v2a_seed{seed}"
+                    td_a.mkdir(parents=True)
+                    (td_a / "summary.json").write_text(json.dumps({
+                        "steps": 200, "phase1_steps": 110, "phase2_steps": 90,
+                        "elapsed_seconds": 190.0, "supervised_tokens": 200000,
+                        "train_token_slots": 200 * 6144,
+                    }))
+                    # E4-v2B & Arm 1-v2B logs: v2B total = 265+165+115+240+115 = 900;
+                    # Arm1-v2B total = 265+0+205+235+215 = 920 >= 900.
+                    (v2_dir / "rerolls").mkdir(exist_ok=True)
+                    for pref, r1_s, rr_s, r2_s, st1, st2 in (
+                        ("e4_v2b", 115.0, 240.0, 115.0, 100, 100),
+                        ("arm1_v2b", 205.0, 235.0, 215.0, 212, 225),
+                    ):
+                        for rn, el, st in (("r1", r1_s, st1), ("r2", r2_s, st2)):
+                            td = v2_dir / "train_logs" / f"{pref}_{rn}_seed{seed}"
+                            td.mkdir(parents=True)
+                            (td / "summary.json").write_text(json.dumps({
+                                "steps": st, "elapsed_seconds": el,
+                                "supervised_tokens": st * 1000, "train_token_slots": st * 6144,
+                            }))
+                        (v2_dir / "rerolls" / f"{pref}_r1_seed{seed}.meta.json").write_text(
+                            json.dumps({"elapsed_seconds": rr_s})
+                        )
+
+                v2_ana = analyze_e4_v2_experiment(
+                    dev_v2_path=dev_path,
+                    e4_v1_results_dir=v1_dir,
+                    v2_results_dir=v2_dir,
+                    student_probe_meta_path=s_meta,
+                    teacher_k3_probe_meta_path=t3_meta,
+                    teacher_k1_probe_meta_path=t1_meta,
+                    seeds=(42, 43, 44),
+                    draws=200,
+                )
+                self.assertEqual(v2_ana["win_win_gates"]["verdict"], "BOTH_V2A_AND_V2B_PASS_WIN_WIN")
+                self.assertTrue(v2_ana["win_win_gates"]["e4_v2a_win_win_passed"])
+                self.assertTrue(v2_ana["win_win_gates"]["e4_v2b_win_win_passed"])
+                self.assertTrue(v2_ana["cost_ledger"]["equal_gpu_time_fairness_audit"]["v2a_le_arm3_eqtime_all_seeds"])
+                self.assertTrue(v2_ana["cost_ledger"]["equal_gpu_time_fairness_audit"]["arm1_v2b_ge_v2b_all_seeds"])
+                self.assertTrue(all(v["all_identities_verified"] for v in v2_ana["e1_decompositions_mean"].values()))
+
+                # Test P2-2 final_lock.json creation, tamper detection, single-shot guard & confirm analysis.
+                ckpt_dir = root / "ckpts"
+                ckpt_dir.mkdir()
+                entries = []
+                ckpt_hashes = {}
+                for arm, seed_list in (
+                    ("S", [None]), ("O", [None]), ("teacher_4b", [None]),
+                    ("arm1_eqtime", [42, 43, 44]), ("e4_v2a", [42, 43, 44]),
+                    ("e4_v2b", [42, 43, 44]), ("arm1_v2b_eqtime", [42, 43, 44]),
+                ):
+                    for s in seed_list:
+                        tag = f"{arm}_seed{s}" if s is not None else arm
+                        p = ckpt_dir / f"{tag}.pt"
+                        p.write_text(f"weights-{tag}", encoding="utf-8")
+                        ckpt_hashes[tag] = file_sha256(p)
+                        entries.append({"arm": arm, "seed": s, "role": "test", "checkpoint": str(p)})
+
+                lock_dir = root / "p2_2"
+                info = create_final_lock(
+                    confirm_v2_path=confirm_path,
+                    expected_confirm_sha256=confirm_sha,
+                    entries=entries,
+                    output_dir=lock_dir,
+                    decode_protocol={"eval_samples": 6, "seed": 10042, "rollout_batch_size": 150},
+                    primary_hypothesis={
+                        "candidate_arm": "e4_v2b",
+                        "baseline_arm": "arm1_v2b_eqtime",
+                        "contrast_name": "e4_v2b_vs_arm1_v2b_eqtime",
+                        "min_pass1_gain": 0.010,
+                        "max_pass_k_regression": 0.010,
+                    },
+                    dev_v2_summary_path=v2_dir / "e4_v2_analysis_summary.json",
+                    make_readonly=True,
+                )
+                lock_path = Path(info["lock_path"])
+                self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o444)
+                verified_lock = verify_final_lock(lock_path)
+                self.assertEqual(verified_lock["num_locked_checkpoints"], len(entries))
+
+                # Cannot overwrite an existing lock file.
+                with self.assertRaises(FileExistsError):
+                    create_final_lock(
+                        confirm_v2_path=confirm_path,
+                        expected_confirm_sha256=confirm_sha,
+                        entries=entries,
+                        output_dir=lock_dir,
+                        decode_protocol={"eval_samples": 6},
+                        primary_hypothesis={},
+                    )
+
+                # Write synthetic confirm_v2 eval files matching exact locked checkpoint SHA-256.
+                hits_map = {
+                    "S": [1] * 10 + [0] * 10,
+                    "O": [2] * 10 + [0] * 10,
+                    "teacher_4b": [6] * 10 + [5] * 10,
+                    "arm1_eqtime": [3] * 10 + [0] * 10,
+                    "arm1_v2b_eqtime": [3] * 10 + [1] * 10,
+                    "e4_v2a": [4] * 10 + [2] * 10,
+                    "e4_v2b": [5] * 10 + [3] * 10,
+                }
+                for e in verified_lock["entries"]:
+                    _write_eval(
+                        lock_dir,
+                        f"confirm_v2_{e['tag']}",
+                        confirm_sha,
+                        e["checkpoint_sha256"],
+                        hits_map[e["arm"]],
+                    )
+
+                conf_sum = analyze_confirm_results(lock_path=lock_path, results_dir=lock_dir, draws=200)
+                self.assertTrue(conf_sum["primary_hypothesis_result"]["confirmed_strict_gate"])
+                self.assertTrue(all(v["all_identities_verified"] for v in conf_sum["e1_decompositions_mean"].values()))
+                self.assertAlmostEqual(conf_sum["leaderboard"]["teacher_4b"]["mean_pass1"], 110.0 / 120.0)
+
+                # Single-shot guard refuses re-running after summary exists.
+                with self.assertRaises(FileExistsError):
+                    run_locked_confirm_eval(lock_path=lock_path, results_dir=lock_dir)
+
+                # Tamper detection on final_lock.json.
+                os.chmod(lock_path, 0o644)
+                os.chmod(lock_dir / "final_lock.sha256", 0o644)
+                lock_path.write_text(lock_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "tampered"):
+                    verify_final_lock(lock_path)
+            finally:
+                os.chmod(confirm_path, 0o644)
+                for p in (root / "p2_2" / "final_lock.json", root / "p2_2" / "final_lock.sha256"):
+                    if p.exists():
+                        os.chmod(p, 0o644)
 
 
 if __name__ == "__main__":

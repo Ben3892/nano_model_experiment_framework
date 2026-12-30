@@ -4,7 +4,7 @@
 
 单机 GPU 的 Qwen3 预训练、权重转换和 GRPO 后训练入口见下文 [Megatron Bridge 与 verl](#bridge-verl)。
 
-[OPD 与 RSI 研究计划](docs/research_plan.md) 从逐题回放开始，区分新增可解题与重复答对，再用权重和数据交叉实验、教师纠错测试决定每道题采用哪种训练方式。文末提供无需训练的迁移统计示例。已完成的首轮零泄漏受控实测（`Exp E` 数据契约、`P1-2` Ridge 0-step 补偿止损、`E1/E2/E3` 因果解耦与前缀纠错悬崖、`E4` 四臂 3-seed 等卡时按题路由）见 [docs/EXP_E_MECHANISM_AND_ROUTING_ZH.md](docs/EXP_E_MECHANISM_AND_ROUTING_ZH.md)（驱动脚本位于 `scripts/exp_e/`）。
+[OPD 与 RSI 研究计划](docs/research_plan.md) 从逐题回放开始，区分新增可解题与重复答对，再用权重和数据交叉实验、教师纠错测试决定每道题采用哪种训练方式。文末提供无需训练的迁移统计示例。已完成的完整零泄漏受控实测与一次性锁榜终测（`Exp E` 数据契约、`P1-2` Ridge 0-step 补偿止损、`E1/E2/E3` 因果解耦与前缀纠错悬崖、`E4-v1` 四臂等卡时对照、`E4-v2` 两阶段融合双赢门禁与 `P2-2 confirm_v2 (300)` 终极锁榜——`E4-v2A` 以更少卡时实现 `pass@1 +2.87 pp` 与 `pass@6 +4.78 pp` 显著双赢）见 [docs/EXP_E_MECHANISM_AND_ROUTING_ZH.md](docs/EXP_E_MECHANISM_AND_ROUTING_ZH.md)（驱动脚本位于 `scripts/exp_e/`）。
 
 ## PyTorch CPU 实验
 
