@@ -416,3 +416,28 @@ python -m src.rsi.run_round --arch hf --device cuda:0 --amp bf16 --verifier gsm8
   --samples 6 --eval-samples 4 --temperature 0.8 --eval-temperature 0.6 --top-k 40 \
   --max-new-tokens 192 --rollout-batch-size 200 --replay-fraction 0.4 --output /tmp/qwen35-gsm8k-rsi
 ```
+
+## Qwen3.5 结构剪枝与跨规模 OPD 恢复实验
+
+仓库提供针对 `Qwen3.5` 混合注意力架构（每 4 层为 `3 × linear_attention + 1 × full_attention`）的结构迁移、渐进残差门控与逐层异构 FFN 物理剪枝模块，配合匹配预算的 `Qwen3.5-4B → 0.8B` 混合轨迹 OPD 恢复及按题配对 bootstrap 审计：
+
+- **核心模块**：
+  - `src/models/qwen35_surgery.py`：整组增删层映射、SwiGLU 通道重要性排序与 Net2Wider/物理切片（同步维护线性/全注意力缓存槽位与绑定 embedding）。
+  - `src/models/qwen35_progressive.py`：临时插回冻结层组与余弦残差门控（`FrozenGroup`），支持配合 `src.opd.run_opd(..., schedule=...)` 实现先渐退后硬导出。
+  - `src/models/qwen35_layerwise.py`：基于 `config.json` 中 `ffn_intermediate_sizes` 重建物理非均匀 FFN 投影，`HFCausalLM.from_pretrained` 自动路由加载。
+- **四轮受控实验入口与实测报告**：
+  1. **等参数深宽搜索（24L×3584 vs 20L×4864 vs 28L×2560）**：`scripts/depth_width/run.sh`，详见 [docs/QWEN35_DEPTH_WIDTH_OPD_ZH.md](docs/QWEN35_DEPTH_WIDTH_OPD_ZH.md)。
+  2. **整组删层 16 步渐进残差门控 A/B 对照**：`scripts/progressive/run.sh`，详见 [docs/QWEN35_PROGRESSIVE_PRUNING_AB_ZH.md](docs/QWEN35_PROGRESSIVE_PRUNING_AB_ZH.md)。
+  3. **固定 24 层均匀 FFN 宽度剪枝（3584 / 3072 / 2560）**：`scripts/ffn_only/run.sh`，详见 [docs/QWEN35_FFN_ONLY_24L_ZH.md](docs/QWEN35_FFN_ONLY_24L_ZH.md)。
+  4. **固定 24 层等参数预算（714.6M）均匀 3072 vs 逐层非均匀 FFN 剪枝 A/B**：`scripts/nonuniform/run.sh`，详见 [docs/QWEN35_NONUNIFORM_FFN_24L_ZH.md](docs/QWEN35_NONUNIFORM_FFN_24L_ZH.md)。
+
+```bash
+# 运行全部剪枝、结构手术与渐进门控 CPU 单元测试
+python -B -m unittest discover -s tests -p 'test_*.py' -v
+
+# 在单卡 GPU 上运行某轮完整复现（示例：固定 24 层均匀 FFN 剪枝）
+export OLD=/path/to/qwen35_depth_width_run
+export D=/path/to/gsm8k_exp_d
+export OUT="runs/qwen35_ffn_only_$(date -u +%Y%m%dT%H%M%SZ)"
+bash scripts/ffn_only/run.sh
+```

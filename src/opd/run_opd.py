@@ -28,7 +28,7 @@ import math
 from pathlib import Path
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Protocol, Sequence, Tuple
 import unicodedata
 
 import torch
@@ -40,6 +40,7 @@ from src.contracts import (
     CheckpointRef,
     RunSummary,
     file_sha256,
+    manifest_sha256,
     validate_run_summary,
 )
 from src.experiment_data import (
@@ -929,7 +930,20 @@ def _load_endpoint_model(
     return model, arch, ckpt_ref
 
 
-def run_opd(args: argparse.Namespace) -> dict[str, Any]:
+class StudentSchedule(Protocol):
+    """Optional temporary student structure. Validation runs between complete steps."""
+
+    validation_steps: Sequence[int]
+
+    def prepare(self, student: nn.Module) -> None: ...
+    def begin_step(self, step: int) -> None: ...
+    def end_step(self, step: int) -> dict[str, Any]: ...
+    def compact(self, student: nn.Module) -> None: ...
+
+
+def run_opd(
+    args: argparse.Namespace, *, schedule: Optional[StudentSchedule] = None
+) -> dict[str, Any]:
     """Execute a complete On-Policy Distillation run and write verified artifacts.
 
     All device, checkpoint, data, and tokenizer alignment validations execute
@@ -1073,6 +1087,9 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
     alignment_cfg = verify_tokenizer_alignment(
         teacher, student, expected_vocab, args.seq_len
     )
+
+    if schedule is not None:
+        schedule.prepare(student)
 
     if gradient_checkpointing:
         if not is_hf_model(student):
@@ -1252,6 +1269,10 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
         student.train()
         total_replay_trajectories = 0
         for step in range(1, args.steps + 1):
+            step_start = time.monotonic()
+            # Keep the same gate until all microbatches and checkpoint replays finish.
+            if schedule is not None:
+                schedule.begin_step(step)
             optimizer.zero_grad(set_to_none=True)
             step_lr = float(optimizer.param_groups[0]["lr"])
             step_total_loss = 0.0
@@ -1264,6 +1285,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
             step_student_traj = 0
             step_teacher_traj = 0
             step_replay_traj = 0
+            anchor_prompts = []
+            anchor_tokens = 0
 
             # Sample all prompts for this optimizer step upfront so KV-cached rollouts
             # can run across the full effective batch while forward/backward stays chunked
@@ -1355,6 +1378,11 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     )
 
+            # Always regenerate in this optimizer step. Keep separate digests so
+            # matched prompt order does not imply sharing student responses.
+            rollout_seconds = time.monotonic() - step_start
+            student_traces = step_trajectories[:step_student_traj]
+            teacher_traces = step_trajectories[step_student_traj:]
             for mb_idx in range(grad_accum_steps):
                 mb_start = mb_idx * args.batch_size
                 mb_end = mb_start + args.batch_size
@@ -1435,6 +1463,8 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                     sft_inputs, sft_labels, sft_mask, sft_attn = _pack_sft_batch(
                         sft_batch_rows, args.seq_len, hf_adapter=hf_adapter
                     )
+                    anchor_tokens += int(sft_mask.sum())
+                    anchor_prompts.extend(row["prompt"] for row in sft_batch_rows)
                     sft_inputs_s = sft_inputs.to(student_device)
                     sft_attn_s = sft_attn.to(student_device)
                     sft_mask_s = sft_mask.to(student_device)
@@ -1515,11 +1545,29 @@ def run_opd(args: argparse.Namespace) -> dict[str, Any]:
                     "student_trajectories": step_student_traj,
                     "teacher_trajectories": step_teacher_traj,
                     "replay_trajectories": step_replay_traj,
+                    "anchor_tokens": anchor_tokens,
+                    "prompt_tokens": sum(len(prefix) for prefix, _ in step_trajectories),
+                    "student_generated_tokens": sum(len(r) for _, r in student_traces),
+                    "teacher_generated_tokens": sum(len(r) for _, r in teacher_traces),
+                    "data_order_sha256": manifest_sha256({
+                        "prompts": [r["prompt"] for r in step_rows], "anchor": anchor_prompts,
+                    }),
+                    "student_responses_sha256": manifest_sha256({"ids": [r for _, r in student_traces]}),
+                    "teacher_responses_sha256": manifest_sha256({"ids": [r for _, r in teacher_traces]}),
+                    "student_init_sha256": student_init_ref.sha256 if student_init_ref else None,
+                    "rollout_seconds": rollout_seconds,
+                    "step_seconds": time.monotonic() - step_start,
+                    **({"schedule": schedule.end_step(step)} if schedule is not None else {}),
                 }
             )
+            if schedule is not None and step < args.steps and step in schedule.validation_steps:
+                write_metric({"step": step, "split": "valid", **evaluate_validation()})
 
         final_eval = evaluate_validation()
         write_metric({"step": args.steps, "split": "valid", **final_eval})
+
+    if schedule is not None:
+        schedule.compact(student)
 
     # Defensive verification that frozen teacher weights never changed.
     teacher_weights_after = model_weights_sha256(teacher)

@@ -343,6 +343,10 @@ def sample(model, questions, count, args, seed, verifier=None):
                 records.append({
                     "id": question["id"], "sample": sample_idx, "response": response, "result": result,
                 })
+                if getattr(args, "record_generated_tokens", False):
+                    # The batch right-pads after EOS. Tokenizing decoded text again
+                    # can merge tokens and would not reproduce the true count.
+                    records[-1]["generated_tokens"] = tokens.index(eos_id) + 1 if eos_id in tokens else len(tokens)
             return records
 
         for question in questions:

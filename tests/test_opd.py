@@ -886,6 +886,13 @@ class OPDEndToEndTest(unittest.TestCase):
         self.assertGreater(summary_r["extra"]["replay_trajectories"], 0)
         self.assertGreater(summary_r["extra"]["student_trajectories"], 0)
         self.assertGreater(summary_r["extra"]["teacher_trajectories"], 0)
+        for line in (out_replay / "metrics.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            if row["split"] == "train":
+                self.assertGreater(row["anchor_tokens"], 0)
+                self.assertEqual(row["student_generated_tokens"] + row["teacher_generated_tokens"],
+                                 row["supervised_tokens"])
+                self.assertEqual(len(row["data_order_sha256"]), 64)
         self.assertLess(
             summary_r["metrics"]["valid_loss"],
             summary_r["metrics"]["initial_valid_loss"],
