@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 
 import torch
-from safetensors import safe_open
 
 from scripts.depth_width.prepare import check_splits
 from src.contracts import file_sha256, manifest_sha256
@@ -32,6 +31,8 @@ def write(path, data):
 
 def verify_projection(old, mapping):
     """Check every retained FP32 tensor against the source, including split down columns."""
+    from safetensors import safe_open
+
     sources = mapping["layer_sources"]
     if sources != [*range(8), *range(12, 24)] or len(mapping["channel_sources"]) != 20:
         raise ValueError("Unexpected layer map")

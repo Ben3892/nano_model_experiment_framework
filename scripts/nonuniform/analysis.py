@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from scripts.depth_width.analysis import DRAWS, SEED
 from scripts.ffn_only.analysis import audit_eval, audit_training, effects, gain_difference
@@ -22,6 +21,8 @@ from src.models.qwen35_surgery import channel_map
 
 def check_disk(path, digest, widths):
     """Inspect physical tensors, independent of the model's declared parameter count."""
+    from safetensors import safe_open
+
     files = hf_checkpoint_manifest(path)
     config = read(path / "config.json")
     if (files["sha256"] != digest or files["nano_checkpoint"]["sha256"] != digest
